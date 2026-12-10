@@ -19,7 +19,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
   if [[ -n "${MOPPER_MAC_DEPS_PREFIX:-}" ]]; then
     export PATH="$MOPPER_MAC_DEPS_PREFIX/bin:$PATH"
     export PKG_CONFIG_LIBDIR="$MOPPER_MAC_DEPS_PREFIX/lib/pkgconfig:$MOPPER_MAC_DEPS_PREFIX/share/pkgconfig"
-    unset PKG_CONFIG_PATH
+    export PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-}"
   elif [[ "$(uname -m)" == x86_64 ]]; then
     export PATH="/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     export PKG_CONFIG_LIBDIR="/opt/local/lib/pkgconfig:/opt/local/share/pkgconfig"
@@ -29,8 +29,9 @@ if [[ "$(uname -s)" == Darwin ]]; then
     export PKG_CONFIG_LIBDIR="/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig"
     unset PKG_CONFIG_PATH
   fi
-  packages=(sdl2 SDL2_image gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gio-2.0 gio-unix-2.0)
+  packages=(sdl2 SDL2_image gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gio-2.0)
   if ! command -v pkg-config >/dev/null || ! pkg-config --exists "${packages[@]}"; then
+    pkg-config --print-errors --exists "${packages[@]}" || true
     echo "Fehlende macOS-Entwicklungsbibliotheken. Bitte install-macos.command oder README-macOS.md verwenden." >&2
     exit 1
   fi
