@@ -10,6 +10,7 @@
 #include <ctime>
 #include <fcntl.h>
 #include <unistd.h>
+#include "pm_project.h"
 
 namespace pm_sessions {
 namespace fs=std::filesystem;
@@ -45,21 +46,26 @@ inline bool atomic_text(const fs::path& path,const std::string& value){
     std::error_code ec;fs::rename(temp,path,ec);return !ec;
 }
 struct Manager {
-    fs::path directory=xdg_data()/"mapper"/"sessions";
+    fs::path project_root=pm_project::root();
+    fs::path directory=project_root/"sessions";
     fs::path config_dir=xdg_config()/"mapper";
-    fs::path active_file=config_dir/"active-session";
+    fs::path active_file=pm_project::is_default(project_root)?config_dir/"active-session":project_root/".active-session";
     std::string active_name="Standard";
     std::string error;
     fs::path path_for(const std::string& name) const {return directory/(name+".mapper");}
     fs::path current_path() const{return path_for(active_name);}
     bool initialize(const fs::path& legacy){
-        std::error_code ec;fs::create_directories(directory,ec);
+        std::error_code ec;
+        if(!pm_project::is_default(project_root)&&!pm_project::ready(project_root)){
+            error="Projektordner nicht erreichbar: "+project_root.string()+" (Laufwerk einhaengen oder project-folder in der MOPPER-Konfiguration korrigieren)";return false;
+        }
+        fs::create_directories(directory,ec);
         if(ec){error="Session-Ordner konnte nicht angelegt werden: "+ec.message();return false;}
         fs::create_directories(config_dir,ec);
         if(ec){error="Konfiguration konnte nicht angelegt werden: "+ec.message();return false;}
         const auto standard=path_for("Standard");
         // Never move/delete the old ~/.pimapper-state file.
-        if(!fs::exists(standard) && fs::is_regular_file(legacy)){
+        if(pm_project::is_default(project_root) && !fs::exists(standard) && fs::is_regular_file(legacy)){
             fs::copy_file(legacy,standard,fs::copy_options::none,ec);
             if(ec){error="Alte Projektdatei konnte nicht kopiert werden: "+ec.message();return false;}
             // The Physarum mask is stored NEXT TO the state and must be migrated too.
@@ -80,6 +86,8 @@ struct Manager {
             if(valid_name(chosen) && fs::is_regular_file(path_for(chosen)))active_name=chosen;
         }
         if(!fs::is_regular_file(current_path())){
+            const auto names=list();if(!names.empty())return write_active(names.front());
+            active_name="Standard";
             // A brand new install gets a valid empty state to remain selectable.
             if(!create_empty("Standard"))return false;
         }

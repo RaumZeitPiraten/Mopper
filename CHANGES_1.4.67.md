@@ -1,0 +1,1 @@
+EDIT-Rahmen: ausgewählte Quellen mit Rahmen und Griffen; inaktive sichtbare Quellen ohne Rahmen, ausgefadete/ausgeblendete oder noch nicht verfügbare Quellen mit dünnem Rahmen. Remote-Auswahl synchronisiert die lokale Quellenauswahl inklusive geteilter Canvas-Medien. RUN bleibt ohne Rahmen.

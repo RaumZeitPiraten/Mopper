@@ -1,0 +1,1 @@
+HUB-PIN vierstellig, deutlich vergrößert. QR-Code nach 10 Sekunden ausblenden; PIN allein 45 Sekunden sichtbar, 60 Sekunden gültig und nach erfolgreicher Kopplung verbraucht. Keine Sperre nach Fehleingaben, lediglich zwei Sekunden Wiederholpause.

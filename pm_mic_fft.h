@@ -7,7 +7,7 @@
 #include <vector>
 namespace pm_fft {
 constexpr int N=4096, rate=48000, hop=1024;
-struct Marker {int id=1; float hz=440, width=100, threshold=.35f; int cooldown=650; bool active=true, above=false, fired=false; uint32_t last=0;};
+struct Marker {int id=1; float hz=440, width=100, threshold=.35f; int cooldown=650; bool active=true, above=false, fired=false; uint32_t last=0; bool local=true,radio=false;int target=-1;};
 struct Analyzer {
  std::array<float,N> ring{},window{}; std::array<std::complex<float>,N> a{}; std::array<float,N/2+1> spectrum{},peak{}; int pos=0, count=0, pending=0;
  Analyzer(){for(int i=0;i<N;++i)window[i]=.5f-.5f*std::cos(6.28318530718f*i/(N-1));}

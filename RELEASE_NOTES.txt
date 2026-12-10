@@ -1,1 +1,1 @@
-1.4.26: MIC FFT im Werkzeugfenster, Marker-ID 1-30, Drag-to-trash, Testbild-Sprueche. Lokale unsignierte Entwicklungsbeta.
+ZEITLEISTE: PAUSE DANACH (0–120 s) und STARTVERZÖGERUNG (0–5 s) mit zwei Griffen, lokal und Remote. 0–0 = aus; gleiche Werte = fest; unterschiedliche Werte = Zufall. Alte Pauseneinstellungen werden übernommen. ESP-NOW-ID-Trigger werden während Startverzögerung, Wiedergabe und anschließender Pause ignoriert; danach wieder triggerbereit. Beide Bereiche pro Quelle gespeichert. ALL PAUSE / individuelles PLAY und ID-only-Empfang bleiben erhalten.

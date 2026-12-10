@@ -1,0 +1,6 @@
+# MOPPER 1.4.51 – Live Preview Beta
+- Remote CANVAS: Vorschau des ersten aktiven Projektors (nicht Gesamtcanvas), AUS als Standard. LITE 320/5, NORMAL 480/15, HIGH 720/25 als Maximalwerte, AUTO 320/5 oder 480/15. Bei niedrigen Render-FPS Herabstufung oder Pause. Beim Tabwechsel endet die Anforderung; GPU-Capture-Lease läuft binnen 1,5 s ab.
+- Framebuffer wird GPU-seitig verkleinert; PBO mit Fence und Poll ohne Wartezeit. Keine synchron wartende Readback-Alternative. GL-Funktionen und Nicht-Multisampling erforderlich. Kopie aus fertigem PBO und kleiner temporärer Dateischreibvorgang noch im Renderthread; PNG-Kompression im HTTP-Prozess. Die Performance muss am Pi gemessen werden.
+- Vorschau separat von WebSocket-Steuerung, eine Anfrage gleichzeitig pro Browser; authentifiziert, keine neue Abhängigkeit. Temporäre Bilddaten lokal, 0600. RTT der WS-Ping/Pong-Verbindung, nicht End-to-End-Bildlatenz.
+- Keine Zeichen-/Warp-Interaktion im Preview in dieser Version; EDIT-Overlays können im Bild erscheinen. Videodecoder unverändert.
+- Tests: echte HTTP-Vorschau mit synthetischen RGBA-Bildern, Authentifizierung, veraltete/ungültige Bilder, PNG-Orientierung; bestehende WS- und UI-Tests; JS-Syntax. Native Kompilierung wegen fehlender Entwicklungsbibliotheken nicht möglich.

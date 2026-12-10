@@ -1,0 +1,6 @@
+# MOPPER 1.4.40 – Testbeta
+- ALL PAUSE / RESUME ALL im Quellenkopf und Remote. Nur Datei-Videos, keine Live-Quellen oder Shader. MIC/ESP-Videoimpulse während der Pause werden nicht nachgeholt. Einzelpausen und Loop-Pausen werden berücksichtigt.
+- Remote-Kopplung bleibt lokal in ~/.local/share/mapper/remote-pairing.key (0600); Browser speichert Schlüssel pro Adresse. Remote bleibt nach explizitem Einschalten auch beim Neustart aktiv; Ausschalten deaktiviert den automatischen Start.
+- Optional Avahi: `sudo apt install avahi-daemon avahi-utils` auf MOPPER-Rechner, dann Remote neu starten. Nach QR-Kopplung Link zur .local-Adresse öffnen und als Lesezeichen speichern. Namensauflösung hängt vom Handy/Netz ab; kein garantierter Android-Hotspot-Support. UDP-Erkennung auf 8766 (Anfrage MOPPER_DISCOVER_V1, JSON-Antwort mit Name/HTTP-Port, ohne Schlüssel) für spätere native App. Keine native App enthalten. HTTP nur in vertrauenswürdigen lokalen Netzen nutzen. Kopplung widerrufen: Remote ausschalten, remote-pairing.key löschen, neu koppeln.
+- Decoder-Metaguard 1.4.39 unverändert.
+- Tests: Remote-Upload, native Importqueue, persistenter Schlüssel/UDP/HTTP-Pause und Video-Metaguard erfolgreich; JS/Python Syntax OK. Vollbuild mangels Entwicklungsbibliotheken nicht ausgeführt; Pi/Android und native Pause noch nicht getestet.

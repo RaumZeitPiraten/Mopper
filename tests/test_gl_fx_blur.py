@@ -108,6 +108,30 @@ assert np.max(np.abs(outputs[1][:,:,:3].astype(float)-outputs[2][:,:,:3]*.5))<=1
 assert np.all(outputs[3][:,:,:3]>=outputs[2][:,:,:3])
 assert all(np.array_equal(x[:,:,3],outputs[2][:,:,3]) for x in outputs)
 print('Bipolar brightness: full black, half level, neutral and lift; unchanged alpha OK')
+# Contrast: midpoint identity, -1 flat middle grey, positive doubles distance.
+contrast_outputs=[]
+for contrast in [-1.,-.5,0.,1.]:
+    init(p,0.);uniform(p,'uLumaMode',0.);uniform(p,'uBrightness',0.);uniform(p,'uSaturation',0.);uniform(p,'uInvert',0.);uniform(p,'uContrast',contrast);uniform(p,'uBlurCached',0.);uniform(p,'uBlurPrepass',0.);glBindFramebuffer(FB,outf);quad(ow,oh);contrast_outputs.append(read(ow,oh))
+neutral=contrast_outputs[2][:,:,:3].astype(float)
+for contrast_value,output in zip([-1.,-.5,0.,1.],contrast_outputs):
+    expected=np.clip((neutral-127.5)*(1+contrast_value)+127.5,0,255)
+    assert np.abs(output[:,:,:3].astype(float)-expected).max()<=2
+    assert np.array_equal(output[:,:,3],contrast_outputs[2][:,:,3])
+uniform(p,'uContrast',0.)
+print('Bipolar contrast: flat, reduced, neutral, increased contrast; unchanged alpha OK')
+# Actual shader: a shadow-protected lift must preserve dark RGB, alpha, and gain brighter areas.
+highlight_outputs=[]
+for gain in [0.,1.,3.]:
+    init(p,0.);uniform(p,'uLumaMode',0.);uniform(p,'uBrightness',0.);uniform(p,'uSaturation',0.);uniform(p,'uInvert',0.);uniform(p,'uHighlights',gain);uniform(p,'uBlurCached',0.);uniform(p,'uBlurPrepass',0.);glBindFramebuffer(FB,outf);quad(ow,oh);highlight_outputs.append(read(ow,oh))
+base=highlight_outputs[0][:,:,:3].astype(float);lum=np.sum(base*np.array([.2126,.7152,.0722]),axis=2)/255
+for gain,img in zip([1.,3.],highlight_outputs[1:]):
+    t=np.clip((lum-.15)/.5,0,1);fac=np.minimum(1+gain*t*t*(3-2*t),255/np.maximum(np.max(base,axis=2),.0001))
+    assert np.abs(img[:,:,:3]-base*fac[:,:,None]).max()<=4
+    assert np.array_equal(img[:,:,3],highlight_outputs[0][:,:,3])
+    assert np.max(img[:,:,:3].astype(float)-base)>15
+uniform(p,'uHighlights',0.)
+print('Highlights: GPU luminance-weighted gain, channel cap and alpha OK')
+
 # A small bright spot must produce one continuous halo, without detached
 # maxima along the horizontal or vertical centerline.
 y=np.full((sh,sw),16,np.uint8);y[sh//2-3:sh//2+3,sw//2-3:sw//2+3]=235

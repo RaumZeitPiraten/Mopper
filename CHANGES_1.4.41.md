@@ -1,0 +1,6 @@
+# MOPPER 1.4.41 – universelle Beta
+- SYSTEM > SYSTEM / START: direkt unter REMOTE FERNBEDIENUNG die optionale Netzwerkerkennung installieren. Anzeige: fehlt, Installation läuft, installiert oder erneut versuchen.
+- Nach ausdrücklicher lokaler Bestätigung wird `pkexec /usr/bin/apt-get install -y avahi-daemon avahi-utils` ohne Shell gestartet. Linux authentifiziert per grafischem Polkit-Agent; MOPPER selbst bleibt unprivilegiert. Bei fehlendem Polkit/Agent oder Paketfehler kann der Terminalbefehl kopiert werden. Fehlerlog wird im erneuten Dialog angezeigt. Kein Remote-API-Befehl für Paketinstallation.
+- Remote-Backend versucht Avahi-Veröffentlichung bei fehlendem/abgebrochenem Dienst alle fünf Sekunden erneut; auch nach der Installation bei laufendem Remote. Keine Änderung der Kopplung, Decoder oder ALL PAUSE.
+- Unterstützt Debian-basierte PCs und Raspberry Pi OS (x86-64/ARM64). Paketinstallation braucht Netzwerk und Administratorrechte, Remote danach nicht unbedingt Internet. Handy-Hotspot und .local-Auflösung sind weiter vom Netzwerk/Handy abhängig.
+- Tests: C++ Setup-Header (ohne privilegierte Installation), Python-Syntax, persistente Remote-Kopplung/UDP/ALL-PAUSE-Befehlsweg, Upload und Importqueue erfolgreich. Vollbuild und echte grafische Paketinstallation mangels Systembibliotheken/Polkit nicht geprüft.

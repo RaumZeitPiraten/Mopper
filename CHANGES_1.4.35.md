@@ -1,0 +1,13 @@
+# MOPPER 1.4.35 – Live-Zeitleisten
+
+* Alle Quellen in der Quellenliste haben eine Zeitleiste/ID-Spur. Videos behalten die echte Decoderzeit und ihre bisherigen Bedienelemente.
+* Bilder, USB-/IP-Kameras, Fensteraufnahme, Shader, Simulationsplugins (z. B. Physarum), Testbilder: eigene monotone Uhr, unabhängig von den Kamerabildern und der Simulation. Sichtbare, nicht pausierte Quellen laufen auch bei geschlossenem Werkzeugfenster.
+* ID-SPUR: Doppelklick zum Anlegen, verschieben, ID 1–30, LOKAL/ESP-NOW, Löschzone und visuelles Aufblitzen wie bei Videos. EDIT und RUN. Pro Quellgruppe nur eine Auslösung, auch bei mehreren Projektoren.
+* ZYKLUS: Dauer per logarithmischem Regler (0,1–3600 s) oder +/- (1 s, mit Shift 0,1 s). Grundeinstellung 5 s für Bilder/Kameras/Fenster, 10 s für andere Endlosquellen. Kamera/Bild/Fenster verwenden vorhandene Triggerdauer (playtimeMax), falls eingestellt. Kürzere Dauer lässt außerhalb liegende Marker stumm, löscht sie nicht. Zeiten bleiben absolut in Sekunden.
+* Dauerhaft sichtbare Live-Quellen wiederholen den Zyklus, ohne das Medium neu zu starten. Beim externen Trigger beginnt der Takt bei 0; zeitlich begrenzte Bild-/Kamera-/Fenstertrigger spielen einen Zyklus und werden danach wie bisher unsichtbar, nun exakt synchron mit letzter ID und Fade/Blur. Die Zeitbegrenzung ist an den Playhead gekoppelt. Eine Pause der Zeituhr hält damit auch einen laufenden zeitbegrenzten Trigger an. Shader-/Testbildquellen behalten ihr bisheriges Sichtbarkeitsverhalten.
+* TAKT NEU, Uhr-Pause/Weiter, Sichtbarkeit. Scrubbing im EDIT-Modus verschiebt ausschließlich die Uhr ohne nachträgliches Senden übersprungener IDs. Kamera/Shader-Pause weiterhin separat verfügbar. Drag an ID-Markern unterdrückt Senden für diese Spur, Zyklusregler und Playhead-Drag halten die Uhr während der Bearbeitung.
+* Live-Zyklus ist session-persistent (vorhandene playtimeMax-Zeile bzw. neue optionale TL_CYCLE-Zeile). Aktuelle Zeitposition wird nicht gespeichert. In RUN wird der Takt frisch gestartet; Triggerquellen warten wie bisher auf eingehende IDs.
+* Bestehende Depth-FX 0.2.0 unverändert, kein neues Plugin notwendig.
+
+## Teststand
+Deterministischer C++-Integrationstest der tatsächlichen Scheduler-Funktionen (SDL-/Medien-Stubs) für freie und einmalige Zyklen, letzte ID vor Unsichtbarwerden, Gruppen-Deduplizierung, Pause, Scrubbing, Daueränderung, Markerbearbeitung, Kameras/Fenster/Bilder/Shader/Testbilder, Überlauf des Millisekundenzählers. Bestehende Video-ID-/Seek-Tests ebenfalls. Keine reale Webcam/ESP-Hardware oder App-GUI in dieser Umgebung; vollständiger Build benötigt SDL2/GStreamer/OpenGL-Entwicklungspakete.

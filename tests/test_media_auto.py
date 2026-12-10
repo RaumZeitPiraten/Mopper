@@ -9,6 +9,9 @@ def main():
     dims = (1920,1080,25,'h264','yuv420p',True)
     assert opt.auto_target((640,360),dims)==(800,450)
     assert opt.auto_target((1920,1080),dims)=='original'
+    assert opt.auto_target((1920,1080),(1920,1080,60,'h264','yuv420p',True),25)==(1920,1080)
+    assert opt.auto_target((240,135),dims,25)==(320,180)
+    assert opt.auto_target((1920,1080),(1920,1080,25,'hevc','yuv420p',True),25)==(1920,1080)
     assert opt.auto_target(None,dims)=='original'
     assert opt.auto_target((100,100),(*dims[:5],False))=='original'
     assert opt.parse_geometry('1,2;0,0',2)==[(1,2),None]

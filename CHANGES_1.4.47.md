@@ -1,0 +1,6 @@
+# MOPPER 1.4.47 Universal Beta
+- Taschenlampe automatisch in der Mitte der aktiven physischen Monitoranordnung (bei Luecke auf einem aktiven Monitor), ohne Quell-/Projektorwahl; Groessenregler steuert Radius; weiterhin automatisches Verblassen.
+- Bewegung und Groesse: 40-ms-Takt, hoehere Normal-/Schnell-Raten, Zeitkorrektur bei variabler Antwortzeit, maximal eine laufende Anfrage pro Griff. HTTP/1.1-Verbindungswiederverwendung, TCP_NODELAY und weniger Zustandspolling waehrend Gesten. Keine dauerhaft eingerastete Bewegung bei Verbindungsverlust.
+- AUTO bei ARM mit mehreren Streams: 160 px minimale lange Seite, 96 px kurze Seite, 32-px-Stufen anstelle 320/128/160, weiterhin 25 % Reserve und 25 FPS sowie bisherige Leistungsobergrenzen. Nur bei bekannter Geometrie; Sonderformate bleiben im Original und werden im Log ausgewiesen.
+- Dauerpruefung nutzt Videostream statt Containerdauer; erzeugte AUTO-Proxys auf Abmessungen, H.264, yuv420p und FPS geprueft. Bestehende kleinere Proxys bei fehlgeschlagenem Neuencode bevorzugen. Originale bleiben unveraendert. Neue Cache-Revision.
+- Tests: FFmpeg vier FHD-Quellen, Hochkant 100x170 Bedarf mit laengerer Tonspur, Desktop-AUTO, HTTP-Authentifizierung/Keepalive/Upload, native Taschenlampenlogik mit SDL-Stubs, JS-Syntax. Native Gesamtkompilierung nicht moeglich (fehlende Dev-Pakete); Zielsystemtest offen.

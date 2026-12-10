@@ -1,0 +1,6 @@
+# MOPPER 1.4.48 Universal Beta
+
+- SYSTEM / SONSTIGES: optionaler TOUCHSCREEN-Schalter, dauerhaft gespeichert; Standard AUS. Kurzer Tap = Linksklick, Ziehen ab 10 Pixeln, langer Druck ab 450 ms = Rechtsklick. Im RUN kein normales Verschieben; Langdruck öffnet das vorhandene RUN-Pie. Im Werkzeugfenster direkte Touch-Klicks. Nur Einfinger-Gesten, kein Pinch/Rotation. Grössere Eck-Hitbox für Touch.
+- Lokale QUELLEN: VIDEO AUSTAUSCHEN für gewähltes lokales Video im MAPPER-Werkzeugtab. Remote QUELLEN: gewähltes Video -> VIDEO AUSTAUSCHEN, Upload mit bestehender authentifizierter Schnittstelle auch im RUN.
+- Neuer Decoder wird vor dem Austausch geprüft (Frame und Dauer); alte Datei bleibt erhalten. Mapping, Gruppe, Reihenfolge, Bildparameter und Triggerzuordnungen bleiben erhalten; Schnitt/Fade werden bei kürzeren Clips begrenzt, Marker bleiben in Sekunden gespeichert. Abspielposition beginnt im Schnittbereich neu. Bei einem anderen Seitenverhältnis bleibt das bisherige Rechteck erhalten. Kurzzeitig zweiter Decoder.
+- Teststatus: SDL-Gesten mit Stub; Remote HTTP/UDP inklusive Ablehnung ungültiger/unauthentifizierter Anfragen; native Importqueue mit Stub. Kein vollständiger nativer Build, fehlende Entwicklungsbibliotheken. Praktischer Touchscreen-/GStreamer-Test ausstehend. Bestehende Videodecoder- und Renderpfade bleiben im Normalbetrieb unverändert.

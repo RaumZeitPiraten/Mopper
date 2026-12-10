@@ -1,0 +1,7 @@
+# MOPPER 1.4.42 – REMOTE / SYSTEM
+- Eigener aufklappbarer REMOTE-Bereich: dauerhafter AN/AUS-Schalter, QR-Code separat anzeigen, Avahi-Status und Installation. Native Toggle-Anzeige liest den tatsächlichen Backend-Zustand; Ein-/Ausschalten und QR funktionieren unabhängig vom aktiven Editor. Klick auf QR bei ausgeschaltetem Remote startet bewusst den Server. Schließen des QR schaltet ihn nicht ab. REMOTE im Pie öffnet den QR.
+- Remote merkt den eingeschalteten Zustand wie bisher; Ausschalten entfernt die Startmarkierung. Kein zweiter Remote-Autostart-Schalter. Backend-Fehler werden im Remote-Bereich angezeigt, statt beliebige Mausklicks zu verschlucken.
+- Bei laufender Fernbedienung aktualisiert das Python-Backend den QR beim Netzwerkadresswechsel; der native Renderer liest die aktualisierte Matrix nur bei sichtbarem QR. Kein WLAN-Wechsel oder Hotspot-Modus erzwungen.
+- SYSTEMSTART / SHUTDOWN enthält den klar bezeichneten Desktop-Autostart (bei Anmeldung) und die bisherige Abschaltzeit. Beide globalen Aktionen funktionieren auch ohne ausgewählten Editor. FPS-Limit und Hilfe unter SONSTIGES. Hilfe öffnet eine sichtbare lokale Tastaturübersicht.
+- Avahi-Installation, Kopplung, ESP, Decoder und übrige Funktionen bleiben erhalten.
+- Native Logik mit Stubs, Remote-Backend/Kopplung/Upload, Avahi-Header, Metaguard und Timeline-Routing geprüft. Vollbuild/GUI-Test wegen fehlender SDL-/GStreamer-Entwicklungsbibliotheken nicht möglich.

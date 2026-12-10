@@ -12,8 +12,8 @@ inline std::vector<Tab> layout(float width,const std::string& module,bool blob){
     out.push_back({FFT,"TRIGGER",0,93});
     out.push_back({SYSTEM,"SYSTEM",0,93});
     float total=0;for(const auto& t:out)total+=t.w;
-    const float scale=std::min(1.f,std::max(1.f,width-127.f)/total);
-    float x=12.f;for(auto& t:out){t.x=x;t.w*=scale;x+=t.w;}
+    const float scale=std::min(1.f,std::max(1.f,width-157.f)/total);
+    float x=42.f;for(auto& t:out){t.x=x;t.w*=scale;x+=t.w;}
     return out;
 }
 inline int hit(const std::vector<Tab>& tabs,float x){
@@ -25,7 +25,7 @@ inline bool contains(const std::vector<Tab>& tabs,int id){
     return false;
 }
 inline bool draggable(const std::vector<Tab>& tabs,float x,float y,float width){
-    return y>=6.f && y<38.f && x>=12.f && x<width-115.f &&
+    return y>=6.f && y<38.f && x>=6.f && x<width-115.f &&
         ((y<8.f || y>36.f) || hit(tabs,x)<0);
 }
 }

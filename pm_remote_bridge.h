@@ -30,9 +30,12 @@ struct Bridge {
     pid_t child=-1;
     std::string statusPath;
     std::string qrPath;
+    std::string qrPin; // one-use PIN, only displayed in the manually opened QR overlay
     std::string qrAddress; // non-secret LAN endpoint label for the overlay
     std::vector<std::string> qrMatrix;
     bool qrVisible=false;
+    bool pinVisible=false; // separate display lifetime; QR stays at ten seconds
+    static constexpr uint32_t PinDisplayMs=45000u;
     bool qrReady=false;
     bool qrError=false;
     int qrSide=250; // wheel-adjustable displayed size, in logical SDL pixels
@@ -44,7 +47,7 @@ struct Bridge {
     uint32_t lastPublish=0;
 
     ~Bridge(){ stop(); }
-    bool start(const std::string& root=".") {
+    bool start(const std::string& root=".",const std::string& uploadDir="",bool requireMarker=false) {
         if(enabled)return true;
         if(access((root+"/remote_control.py").c_str(),R_OK)!=0){
             std::fprintf(stderr,"[REMOTE] remote_control.py fehlt\n");return false;
@@ -87,8 +90,10 @@ struct Bridge {
         const std::string script=root+"/remote_control.py";
         std::vector<std::string> args={"python3",script,"--parent",pp,
             "--status",statusTemplate,"--qr-file",qrTemplate,
-            "--token-file",tokenTemplate,
+            "--token-file",tokenTemplate,"--remember",
             "--control-port",cp};
+        if(!uploadDir.empty()){args.push_back("--upload-dir");args.push_back(uploadDir);}
+        if(requireMarker)args.push_back("--require-marker");
         std::vector<char*> av;
         for(std::string& s:args)av.push_back(s.data());
         av.push_back(nullptr);
@@ -100,7 +105,7 @@ struct Bridge {
             ::close(fd);return false;
         }
         controlFd=fd;child=spawned;statusPath=statusTemplate;qrPath=qrTemplate;
-        qrMatrix.clear();qrAddress.clear();qrReady=false;qrError=false;
+        qrMatrix.clear();qrAddress.clear();qrPin.clear();pinVisible=false;qrReady=false;qrError=false;
         enabled=true;failed=false;qrVisible=true;lastPublish=0;qrLastRead=0;
         std::fprintf(stderr,"[REMOTE] gestartet: PID %ld, Kontrollport 127.0.0.1:%u\n",
            long(child),controlPort);
@@ -109,16 +114,32 @@ struct Bridge {
     void stop(){
         if(child>0){::kill(child,SIGTERM);::waitpid(child,nullptr,WNOHANG);child=-1;}
         if(controlFd>=0){::close(controlFd);controlFd=-1;}
-        if(!statusPath.empty()){::unlink(statusPath.c_str());statusPath.clear();}
-        if(!qrPath.empty()){::unlink(qrPath.c_str());qrPath.clear();}
-        qrVisible=false;qrReady=false;qrError=false;qrMatrix.clear();qrAddress.clear();
+        if(!statusPath.empty()){::unlink((statusPath+".preview").c_str());::unlink((statusPath+".preview.new").c_str());::unlink(statusPath.c_str());statusPath.clear();}
+        if(!qrPath.empty()){::unlink((qrPath+".pair").c_str());::unlink((qrPath+".pin").c_str());::unlink(qrPath.c_str());qrPath.clear();}
+        qrVisible=false;pinVisible=false;qrReady=false;qrError=false;qrMatrix.clear();qrAddress.clear();qrPin.clear();
         enabled=false;
+    }
+    void requestPairingPin(){
+        qrPin.clear();
+        if(!enabled || qrPath.empty())return;
+        ::unlink((qrPath+".pin").c_str());
+        const int fd=::open((qrPath+".pair").c_str(),O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW,0600);
+        if(fd>=0){::close(fd);pinVisible=true;}
+    }
+    void expirePinDisplay(uint32_t now){
+        if(pinVisible && now-qrStartTick>=PinDisplayMs){pinVisible=false;qrPin.clear();}
     }
     // Poll once per 180 ms; the child atomically publishes this small, private file.
     // Keep the pixels entirely in the native renderer, without creating any window.
     void pollQr(uint32_t now){
-        if(!enabled || qrReady || qrError || (qrLastRead && now-qrLastRead<180))return;
+        if(!enabled || (qrLastRead && now-qrLastRead<((qrVisible&&!qrReady)?180u:1000u)))return;
         qrLastRead=now;
+        if(pinVisible){
+            std::ifstream pinIn(qrPath+".pin");
+            std::string pin;
+            if(std::getline(pinIn,pin) && pin.size()==4 && pin.find_first_not_of("0123456789")==std::string::npos)qrPin=pin;
+            else if(!qrPin.empty()){qrPin.clear();pinVisible=false;} // consumed/expired
+        }
         std::ifstream in(qrPath);
         if(!in)return;
         std::string tag;
@@ -129,7 +150,9 @@ struct Bridge {
         if(!std::getline(in,address)||!std::getline(in,dim))return;
         int count=0;
         try{count=std::stoi(dim);}catch(...){qrError=true;return;}
-        if(count<21 || count>177 || address.size()>96){qrError=true;return;}
+        if(count<21 || count>177 || address.size()>96 || address.find_first_not_of("0123456789.:")!=std::string::npos){qrError=true;return;}
+        qrAddress=address;
+        if(!qrVisible)return;
         std::vector<std::string> rows;
         for(int y=0;y<count;y++){
             std::string row;
@@ -141,7 +164,7 @@ struct Bridge {
         }
         qrAddress=std::move(address);
         qrMatrix=std::move(rows);
-        qrReady=true;
+        qrReady=true;qrError=false;
     }
     void poll(const std::function<void(const std::string&)>& fn){
         if(!enabled)return;

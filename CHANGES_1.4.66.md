@@ -1,0 +1,1 @@
+Projektorsperre greift nun auf allen Ausgängen vor Medien-Geometrieaktionen, auch bei aus anderen Fenstern stammenden Canvas-Medien. Warnung am Mauszeiger; Pizza-Menü, Z-Sondermodus und Malen unverändert.

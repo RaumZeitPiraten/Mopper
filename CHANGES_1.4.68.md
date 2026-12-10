@@ -1,0 +1,1 @@
+Global eine aktive Medienquelle pro MOPPER: Auswahl lokal, per Werkzeug oder Remote entfernt die farbigen Auswahlrahmen aller anderen Quellen auf allen Monitoren. Dünne Rahmen fehlender Bilder und RUN ohne Rahmen unverändert.

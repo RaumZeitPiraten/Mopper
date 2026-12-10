@@ -159,7 +159,7 @@ def local_zip_contents(file):
         if not isinstance(ident,str) or not PLUGIN_ID_RE.fullmatch(ident):
             raise RuntimeError('Ungültige Plugin-ID.')
         kind=meta.get('kind')
-        if kind not in ('blobtracker','shader'):
+        if kind not in ('blobtracker','shader','depth'):
             raise RuntimeError('Plugin-Typ wird noch nicht unterstützt.')
         specs=meta.get('files',[])
         if not isinstance(specs,list) or not specs or len(specs)>100:
@@ -173,6 +173,9 @@ def local_zip_contents(file):
                 raise RuntimeError('Unsicherer Dateipfad.')
             if kind=='blobtracker':
                 if name!='gstpmblob.cpp' and name!='README.txt':raise RuntimeError('Blobtracker-Datei nicht erlaubt: '+name)
+            elif kind=='depth':
+                if name not in ('depth.cpp','depth_api.h','depth_settings.h','depth_render.h','depth_ai.py','KI_Aktivieren.sh','README.txt'):
+                    raise RuntimeError('Nicht erlaubte Depth-Datei: '+name)
             elif not name.startswith('modules/') or len(Path(name).parts)<3 or Path(name).suffix.lower() not in SAFE_ASSET_EXT:
                 raise RuntimeError('Nicht erlaubte Shader-Datei: '+name)
             if name in expected:raise RuntimeError('Datei doppelt.')
@@ -186,6 +189,8 @@ def local_zip_contents(file):
             raise RuntimeError('Unerwartete Dateien im Pluginpaket.')
         if kind=='blobtracker' and ('gstpmblob.cpp' not in expected or ident!='blobtracker'):
             raise RuntimeError('Blobtracker-Quellcode fehlt.')
+        if kind=='depth' and (ident!='depth' or not {'depth.cpp','depth_api.h','depth_settings.h','depth_render.h','depth_ai.py','KI_Aktivieren.sh'}.issubset(expected)):
+            raise RuntimeError('Depth-Plugin unvollständig.')
         if kind=='shader' and not any(n.endswith('.cfg') for n in expected):
             raise RuntimeError('Shader-Paket enthält keine .cfg-Datei.')
         return meta,expected
@@ -213,6 +218,10 @@ def install_local(file):
                 str(stage/'gstpmblob.cpp'),'-o',str(stage/'libgstpmblob.so'),*flags],
                 capture_output=True,text=True)
             if cp.returncode:raise RuntimeError('Blobtracker konnte nicht kompiliert werden:\n'+cp.stderr[-1800:])
+        if meta['kind']=='depth':
+            cp=subprocess.run(['g++','-std=c++17','-O2','-g0','-fPIC','-shared','-pthread',
+                str(stage/'depth.cpp'),'-o',str(stage/'libpmdepth.so')],capture_output=True,text=True)
+            if cp.returncode:raise RuntimeError('Depth konnte nicht kompiliert werden:\n'+cp.stderr[-1800:])
         # Compile declarative UI metadata once, never invoke Python during rendering.
         if meta['kind']=='blobtracker':
             from plugin_controls import runtime_schema
@@ -268,9 +277,10 @@ def zenity_value(args):
 def install_gui_zip(file):
     with zipfile.ZipFile(file) as z:
         meta=json.loads(z.read('manifest.json'))
-    if meta.get('format')=='mapper-local-plugin-v1' and meta.get('kind') in ('blobtracker','shader'):
+    if meta.get('format')=='mapper-local-plugin-v1' and meta.get('kind') in ('blobtracker','shader','depth'):
         desc=('Blobtracker enthält nativen C++-Code, der auf diesem Rechner kompiliert und ausgeführt wird.'
               if meta.get('kind')=='blobtracker' else
+              'Depth enthält nativen C++-Code, der lokal kompiliert wird. KI wird separat installiert.' if meta.get('kind')=='depth' else
               'Shader-Plugins können GPU-Code ausführen.')
         if subprocess.run(['zenity','--question','--title=MOPPER · Plugin-Vertrauen',
                '--width=520','--text='+desc+'\nNur installieren, wenn du dieser Quelle vertraust?'],check=False).returncode:

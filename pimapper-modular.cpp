@@ -23,11 +23,17 @@
 #include "pm_video_pbo.h"
 #include "pm_video_proxy_geometry.h"
 #include "pm_proxy_advice.h"
+#include "pm_output_slots.h"
+#include "pm_esp_traffic.h"
+#include "pm_remote_keyboard.h"
+#include "pm_meshlink.h"
 #include "pm_fx_resolution.h"
 #include "pm_ui_scale.h"
 #include "pm_ip_camera.h"
 #include <gst/video/video.h>
 #include "pm_video_unpack.h"
+#include "pm_video_meta_guard.h"
+#include <gst/video/gstvideometa.h>
 
 #include <algorithm>
 #include <random>
@@ -38,6 +44,7 @@
 #include "influence_mask.h"
 #include "influence_capture.h"
 #include <sys/wait.h>
+#include "pm_system_power.h"
 #include <spawn.h> // media preparation in child process
 #include "source_rotation.h"
 #include "projective_mapping.h"
@@ -72,8 +79,10 @@
 #include <dlfcn.h>
 #include "module_api.h"
 #include "plugin_registry.h"
+#include "pm_depth_host.h"
 #include "pm_plugin_controls.h"
 #include "pm_tool_tabs.h"
+#include "pm_tool_geometry.h"
 #include "pm_projection_coverage.h"
 #include "pm_trigger_timing.h"
 #include "pm_mic_switch.h"
@@ -90,6 +99,7 @@
 #include "pm_ui_font.h"  // TrueType-UI-Schrift mit Rueckfall auf die Strichschrift
 #include "pm_cursor_settings.h" // Global gespeicherte Mauszeiger-Einstellungen
 #include "pm_display_resolution.h"
+#include "pm_avahi_setup.h"
 #include "pm_remote_bridge.h" // Local offline tablet remote (on demand only)
 #include "pm_lfo.h" // Plugin-owned LFO metadata; frame-rate-independent sine // AUTO-Format aus aktiver Beamergeometrie
 
@@ -218,6 +228,8 @@ static const char* FS_SRC =
     "uniform sampler2D uTexV;\n"
     "uniform float uIsYUV;\n"
     "uniform float uBrightness;\n"
+    "uniform float uContrast;\n"
+    "uniform float uHighlights;\n"
     "uniform float uSaturation;\n"
     "uniform float uInvert;\n"
     "uniform float uAlpha;\n"
@@ -389,9 +401,12 @@ static const char* FS_SRC =
     "    if (base<0.0001) c.rgb = vec3(material);\n"
     "    c.rgb = clamp(c.rgb,0.0,1.0);\n"
     "  }\n"
+    // Lichter: luminance-weighted gain; protect shadows and preserve hue.
+    "  if(uHighlights > 0.0) { float lum=dot(c.rgb,vec3(0.2126,0.7152,0.0722)); float peak=max(c.r,max(c.g,c.b)); float gain=1.0+uHighlights*smoothstep(0.15,0.65,lum); c.rgb *= min(gain,1.0/max(peak,0.0001)); }\n"
     // Gamma-Lift (Schwarz bleibt Schwarz)
     "  if(uBrightness > 0.0) c.rgb = pow(max(c.rgb,vec3(0.0)), vec3(1.0 / (1.0 + uBrightness)));\n"
     "  else if(uBrightness < 0.0) c.rgb *= max(0.0, 1.0 + uBrightness);\n"
+    "  if(uContrast != 0.0) c.rgb = clamp((c.rgb-vec3(0.5))*(1.0+uContrast)+vec3(0.5),0.0,1.0);\n"
     // Saettigung: -1 = Graustufen, 0 = normal, +1 = push
     "  if(uSaturation != 0.0) {\n"
     "    float gray = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));\n"
@@ -804,6 +819,8 @@ struct SharedMediaSource {
     uint64_t polledHostFrame=~uint64_t(0); // do not query pipeline N times for N projectors
     double cachedPos=0,cachedDur=0;
     bool loggedYuv=false;
+    std::string videoDiagnosticName; // immutable while streaming
+    std::atomic<uint64_t> videoDroppedFrames{0},videoPaddedFrames{0};
     std::atomic<bool> mappingStill{false};
     bool mappingStillResume=false; // main thread only: playback before preview
     // 1.3.22: A decode pipeline can report not-negotiated on the Pi 4
@@ -958,6 +975,12 @@ struct Layer {
     // FX plugin: unlike legacy camera:blob sources, keep the original medium.
     // Only one decoder per source/FX cohort and the plugin remains separately installable.
     bool blobFxEnabled=false;
+    PMDepthSettings depthFx=depth::defaults();
+    int depthQuality=0;
+    float depthSmoothing=.35f;
+    std::shared_ptr<pm_depth_host::Runner> depthRunner;
+    bool depthWasActive=false;
+    uint64_t depthOutputSeen=~uint64_t(0);
     int blobAnalysisScale=75, blobMaxFps=20, blobQuality=2; // FX output quality: 0 fast, 1 normal, 2 fine
     bool cameraFailed=false;
     uint64_t mediaSeen=~uint64_t(0);
@@ -995,6 +1018,8 @@ struct Layer {
     double       lumaSoftness = 0.06;  // 0..0.5, 0 fast harte Kante
     double       lumaBlack = 0.0;  // Luma Schwarzpunkt: Grau nach Schwarz im Key
     double       lumaWhite = 1.0;  // Luma Weisspunkt: nur Key-Luminanz betroffen
+    double       highlights = 0.0;     // 0..3, shadow-protected gain
+    double       contrast = 0.0;       // -1..1, 0 neutral
     double       brightness = 0.0;     // -1..1, 0 neutral, positive Gamma-Lift
     double       saturation = 0.0;     // -1..+1, 0 = normal
     double       invert    = 0.0;      // 0 oder 1 (Toggle)
@@ -1002,9 +1027,12 @@ struct Layer {
     double       maskRound = 0.0;      // Masken-Rundung (0=Rechteck, 1=Kreis)
     double       maskSoft  = 0.0;      // Masken-Softness (0=hart, bis ~0.4)
     // Optional pause after the selected video segment. 0=off, 1=fixed, 2=random.
-    int          loopPauseMode=0;
-    double       loopPauseMin=5.0;
-    double       loopPauseMax=10.0;
+    int          loopPauseMode=0; // derived from range; legacy session compatibility
+    double       loopPauseMin=0.0;
+    double       loopPauseMax=0.0;
+    double       triggerDelayMin=0.0,triggerDelayMax=0.0;
+    int          triggerWait=0; // 1=start delay, 2=post-trigger cooldown
+    uint32_t     triggerWaitUntil=0;
     bool         loopPauseWaiting=false; // runtime only
     uint32_t     loopPauseUntil=0;
     double       playtimeStart = 0.0;  // Start-Trim in Sekunden
@@ -1042,11 +1070,15 @@ struct Layer {
     GstElement*  appsink  = nullptr;
     GstBus*      bus      = nullptr;
     bool         paused   = false;
+    // Runtime-only explicit transport pause, distinct from trigger/loop waiting.
+    bool         manualPauseActive=false, pausedByAll=false, pausedBeforeAll=false;
+    uint32_t     manualPauseSince=0;
 
     GLuint       tex = 0;
     GLuint       texU = 0, texV = 0;   // UV-Plane-Texturen fuer I420/YUV
     bool         isYUV = false;        // letztes Upload-Format
     pm_video::TextureRing<PMVideoTextureSet,void*> videoRing;
+    std::atomic<uint64_t> videoDroppedFrames{0},videoPaddedFrames{0};
     bool         yuvLogged = false;   // Debug: einmalig Buffer-Info loggen
     int          texW = 0, texH = 0;
 };
@@ -1061,7 +1093,7 @@ enum PieAction {
     PA_OPEN_PLAYTIME, PA_OPEN_TIMELINE, PA_OPEN_FADE, PA_OPEN_BRIGHTNESS, PA_OPEN_SATURATION, PA_OPEN_BLUR, PA_OPEN_LUMA,
     PA_LUMA_OFF, PA_LUMA_BLACK, PA_LUMA_WHITE, PA_LUMA_LEVELS,
     PA_TOGGLE_INVERT, PA_OPEN_ESP, PA_START_POINT_EDIT,
-    PA_NEW_SOURCE, PA_NEW_IMAGE, PA_NEW_VIDEO, PA_NEW_WINDOW, PA_NEW_CAMERA, PA_NEW_IP_CAMERA, PA_EDIT_IP_CAMERA, PA_NEW_CAMERA_TEST, PA_NEW_BLOB, PA_OPEN_BLOB_SETTINGS, PA_BLOB_THRESHOLD, PA_BLOB_BLUR, PA_BLOB_LENGTH, PA_BLOB_WIDTH, PA_BLOB_COLOR, PA_BLOB_MODE, PA_BLOB_TRAIL, PA_BLOB_DECAY, PA_BLOB_DENSITY, PA_BLOB_FREEZE, PA_BLOB_FX_TOGGLE, PA_BLOB_QUALITY_SLIDER, PA_BLOB_QUALITY_FAST, PA_BLOB_QUALITY_NORMAL, PA_BLOB_QUALITY_FINE, PA_BLOB_GROUP_DETECTION, PA_BLOB_GROUP_LINE, PA_BLOB_GROUP_ONION, PA_BLOB_WORM_MENU, PA_BLOB_WORM_TOGGLE, PA_BLOB_WORM_LENGTH, PA_BLOB_WORM_SPEED, PA_BLOB_WORM_MORE, PA_BLOB_WORM_COUNT, PA_BLOB_WORM_CONNECT, PA_BLOB_WORM_RANDOM, PA_BLOB_WORM_TAPER, PA_BLOB_WORM_BRANCH, PA_BLOB_WORM_GROW, PA_OPEN_CAMERA,
+    PA_NEW_SOURCE, PA_NEW_IMAGE, PA_NEW_VIDEO, PA_REPLACE_VIDEO, PA_TOUCH_TOGGLE, PA_NEW_WINDOW, PA_NEW_CAMERA, PA_NEW_IP_CAMERA, PA_EDIT_IP_CAMERA, PA_NEW_CAMERA_TEST, PA_NEW_BLOB, PA_OPEN_BLOB_SETTINGS, PA_BLOB_THRESHOLD, PA_BLOB_BLUR, PA_BLOB_LENGTH, PA_BLOB_WIDTH, PA_BLOB_COLOR, PA_BLOB_MODE, PA_BLOB_TRAIL, PA_BLOB_DECAY, PA_BLOB_DENSITY, PA_BLOB_FREEZE, PA_BLOB_FX_TOGGLE, PA_BLOB_QUALITY_SLIDER, PA_BLOB_QUALITY_FAST, PA_BLOB_QUALITY_NORMAL, PA_BLOB_QUALITY_FINE, PA_BLOB_GROUP_DETECTION, PA_BLOB_GROUP_LINE, PA_BLOB_GROUP_ONION, PA_BLOB_WORM_MENU, PA_BLOB_WORM_TOGGLE, PA_BLOB_WORM_LENGTH, PA_BLOB_WORM_SPEED, PA_BLOB_WORM_MORE, PA_BLOB_WORM_COUNT, PA_BLOB_WORM_CONNECT, PA_BLOB_WORM_RANDOM, PA_BLOB_WORM_TAPER, PA_BLOB_WORM_BRANCH, PA_BLOB_WORM_GROW, PA_OPEN_CAMERA,
     PA_OPEN_CODE, PA_IMPORT_SHADERTOY, PA_NEW_SHADER_FILE, PA_NEW_PHYSARUM,
     PA_OPEN_TEST_SOURCES, PA_OPEN_DEMO_SOURCES, PA_DEMO_IMAGE, PA_DEMO_VIDEO, PA_DEMO_SHADER,
     PA_TEST_GRID, PA_TEST_CHECKER, PA_TEST_COORDS,
@@ -1080,6 +1112,7 @@ enum PieAction {
     PA_SHUTDOWN_OPEN, PA_SHUTDOWN_CONFIRM_YES, PA_SHUTDOWN_CONFIRM_NO, PA_SHUTDOWN_CANCEL,
     PA_OPEN_MEDIA, PA_MEDIA_AUTO, PA_MEDIA_480, PA_MEDIA_720, PA_MEDIA_ORIGINAL, PA_MEDIA_ADVICE, PA_MEDIA_SELECTED,
     PA_OPEN_SESSIONS, PA_SESSION_NEW, PA_SESSION_OPEN, PA_SESSION_SAVE, PA_SESSION_SAVE_AS,
+    PA_PROJECT_FOLDER, PA_FPS_AUTO, PA_FPS_30, PA_FPS_60, PA_FPS_OFF,
     PA_REMOTE_TOGGLE, PA_OPEN_PLUGINS, PA_PLUGIN_INSTALL, PA_PLUGIN_ONLINE, PA_PLUGIN_STATUS, PA_PLUGIN_CATALOG, PA_PLUGIN_SOURCE, PA_PLUGIN_SOURCE_OPEN,
     PA_OPEN_SETTINGS, PA_OPEN_DISPLAYS, PA_NEW_TESTBILD, PA_HELP, PA_OPEN_PARAM,
     PA_OPEN_PIE_SIZE, PA_PIE_SIZE_SMALL, PA_PIE_SIZE_NORMAL, PA_PIE_SIZE_LARGE, PA_UNUSED_FX_QUALITY, PA_UNUSED_FX_ORIGINAL, PA_UNUSED_FX_AUTO,
@@ -1093,7 +1126,10 @@ enum PieAction {
     PA_TOOL_PAINT_RESTORE, PA_TOOL_PAINT_BACKUP, PA_TOOL_PAINT_REFERENCE,
     PA_TOOL_START_TOGGLE, PA_TOOL_START_CLEAR, PA_TOOL_ID_TOGGLE,
     PA_TOOL_INFLUENCE_TOGGLE,
-    PA_DYN_BLOB_BASE=1000, PA_DYN_BLOB_GROUP=1100, PA_DYN_BLOB_LAST=1107,
+    PA_OPEN_DEPTH, PA_AVAHI_SETUP, PA_REMOTE_QR,
+    PA_MESH_PREV, PA_MESH_NEXT, PA_MESH_GLOBAL, PA_MESH_MIC, PA_MESH_OTHERS, PA_MESH_DEFAULT,
+    PA_PIE_MODE_TOGGLE, // UI-only: never stored in a project
+    PA_DYN_BLOB_BASE=1000, PA_DYN_BLOB_GROUP=1100, PA_DYN_BLOB_LAST=1107
 };
 struct PieItem { const char* label; PieAction action; };
 
@@ -1103,7 +1139,7 @@ enum SliderField { SF_PLAYTIME, SF_PLAYTIME_START, SF_FADE_IN, SF_FADE_OUT, SF_B
                    SF_BLOB_DENSITY, SF_BLOB_ANALYSIS_SCALE, SF_BLOB_MAX_FPS,
                    SF_BLOB_QUALITY, SF_BLOB_WORM_LENGTH, SF_BLOB_WORM_SPEED, SF_BLOB_WORM_COUNT, SF_BLOB_WORM_CONNECT, SF_BLOB_WORM_RANDOM, SF_BLOB_WORM_TAPER, SF_BLOB_WORM_BRANCH, SF_BLOB_WORM_GROW, SF_SHUTDOWN_MINUTES, SF_CURSOR_SIZE, SF_CROSSHAIR_WIDTH,
                    SF_TOOL_PAINT_RADIUS, SF_TOOL_PAINT_OPACITY, SF_TOOL_PAINT_FEATHER,
-                   SF_TOOL_START_RADIUS,
+                   SF_TOOL_START_RADIUS, SF_CONTRAST, SF_HIGHLIGHTS,
                    // Einflussfelder MUESSEN am Ende stehen: SF_INF_THRESHOLD ist
                    // die untere Grenze fuer die Einfluss-Invalidierung.
                    SF_DYN_BLOB_BASE=1000, SF_INF_THRESHOLD=1100, SF_INF_STRENGTH, SF_INF_SOFTNESS, SF_INF_PERSISTENCE };
@@ -1133,7 +1169,9 @@ struct PieLevel {
     PieTimeType timeType = PT_BLUR; // when PK_TIME_RING
 };
 
+enum PieRoot { PR_OTHER, PR_BACKGROUND, PR_LAYER, PR_SYSTEM, PR_ASSIGN_EMPTY, PR_ASSIGN_MEDIA, PR_ASSIGN_SHADER };
 struct PieMenu {
+    PieRoot              root = PR_OTHER;
     bool                 active = false;
     float                cx = 0, cy = 0;
     float                rIn = 52.0f, rOut = 148.0f;
@@ -1171,11 +1209,12 @@ static PieItem LAYER_MAIN_ITEMS[] = {
     {"X",        PA_OPEN_DELETE_CONFIRM},
 };
 static PieItem SYSTEM_ITEMS[] = {
+    {"SIMPLE",PA_PIE_MODE_TOGGLE},
     {"AUTOSTART",PA_AUTOSTART_TOGGLE},
     {"ABSCHALTEN",PA_SHUTDOWN_OPEN},
     {"UPDATE",PA_UPDATE_OPEN},
     {"ZURÜCK",PA_UPDATE_ROLLBACK},
-    {"SESSION",PA_OPEN_SESSIONS},
+    {"PROJEKT",PA_OPEN_SESSIONS},
     {"KONVERTIERUNG",PA_OPEN_MEDIA},
     {"PLUGINS",PA_OPEN_PLUGINS}, // Aus dem SYSTEM-Pie direkt zu lokalem ZIP-Installer.
     {"REMOTE",PA_REMOTE_TOGGLE}, // On-demand LAN remote, no extra hotspot device.
@@ -1233,6 +1272,7 @@ static PieItem SESSION_ITEMS[] = {
     {"ÖFFNEN",PA_SESSION_OPEN},
     {"SPEICHERN",PA_SESSION_SAVE},
     {"SPEICHERN ALS",PA_SESSION_SAVE_AS},
+    {"PROJEKTORDNER",PA_PROJECT_FOLDER},
 };
 
 static PieItem SHUTDOWN_CONFIRM_ITEMS[] = {
@@ -1261,7 +1301,7 @@ static void pm_shutdown_status_update(){
 }
 static PieItem FX_ITEMS[] = {
     {"PARAM",    PA_OPEN_PARAM},
-    {"HELL",     PA_OPEN_BRIGHTNESS},
+    {"HELL/KONT", PA_OPEN_BRIGHTNESS},
     {"SÄTT",    PA_OPEN_SATURATION},
     {"INVERT",   PA_TOGGLE_INVERT},
     {"BLEND",    PA_OPEN_BLEND},
@@ -1269,6 +1309,7 @@ static PieItem FX_ITEMS[] = {
     {"FADE",     PA_OPEN_FADE}, // Kreiszeitleiste auch ohne altes PLAY-Untermenue erreichbar.
     {"LUMA",     PA_OPEN_LUMA},
     {"BLOB FX",  PA_BLOB_FX_TOGGLE}, // local optional plugin, valid for video/camera
+    {"DEPTH FX", PA_OPEN_DEPTH},
 };
 static PieItem LUMA_ITEMS[] = {
     {"AUS",       PA_LUMA_OFF},
@@ -1362,6 +1403,51 @@ static PieItem INFLUENCE_EFFECT_ITEMS[] = {
     {"ORIGINAL", PA_INF_VISIBILITY},
 };
 
+// SIMPLE is a pure view preference; it neither disables nor resets processing.
+static bool g_pieSimple=false; // Existing installations keep their ADVANCED UI by default.
+static void pm_load_pie_mode(){
+    std::ifstream f(pm_project::config()/"pie-mode");std::string mode;
+    g_pieSimple=bool(f>>mode) && mode=="simple";
+}
+static void pm_save_pie_mode(){
+    if(!pm_project::save_setting("pie-mode",g_pieSimple?"simple":"advanced"))
+        fprintf(stderr,"[Pie] Menue-Modus konnte nicht gespeichert werden.\n");
+}
+static PieItem SIMPLE_BACKGROUND_ITEMS[] = {
+    {"QUELLE",PA_NEW_SOURCE},{"EBENEN",PA_OPEN_LAYER_PICK},
+    {"DISPLAYS",PA_OPEN_DISPLAYS},{"SYSTEM",PA_OPEN_SYSTEM},
+};
+static PieItem SIMPLE_LAYER_MAIN_ITEMS[] = {
+    {"QUELLE",PA_NEW_SOURCE},{"FX",PA_OPEN_FX},{"LAYER",PA_OPEN_LAYER},
+    {"AUSGABE",PA_OPEN_OUTPUTS},{"SYSTEM",PA_OPEN_SYSTEM},{"X",PA_OPEN_DELETE_CONFIRM},
+};
+static PieItem SIMPLE_SOURCE_ITEMS[] = {
+    {"BILD",PA_NEW_IMAGE},{"VIDEO",PA_NEW_VIDEO},
+};
+static PieItem SIMPLE_FX_ITEMS[] = {
+    {"HELL/KONT",PA_OPEN_BRIGHTNESS},{"SÄTT",PA_OPEN_SATURATION},
+    {"INVERT",PA_TOGGLE_INVERT},{"BLEND",PA_OPEN_BLEND},{"BLUR",PA_OPEN_BLUR},
+    {"FADE",PA_OPEN_FADE},{"LUMA",PA_OPEN_LUMA},
+};
+static PieItem SIMPLE_LAYER_ITEMS[] = {
+    {"WAHL",PA_OPEN_LAYER_PICK},{"VORN",PA_LAYER_UP},{"HINTEN",PA_LAYER_DOWN},
+    {"SCHLOSS",PA_LAYER_LOCK},{"SICHTBAR",PA_TOGGLE_VISIBLE},{"RESET",PA_RESET},
+    {"STANDBILD",PA_MAPPING_STILL},
+};
+static PieItem SIMPLE_SYSTEM_ITEMS[] = {
+    {"ADVANCED",PA_PIE_MODE_TOGGLE},
+    {"AUTOSTART",PA_AUTOSTART_TOGGLE},{"ABSCHALTEN",PA_SHUTDOWN_OPEN},
+    {"UPDATE",PA_UPDATE_OPEN},{"PROJEKT",PA_OPEN_SESSIONS},{"KONVERTIERUNG",PA_OPEN_MEDIA},{"REMOTE",PA_REMOTE_TOGGLE},
+};
+static PieItem SIMPLE_SESSION_ITEMS[] = {
+    {"NEU",PA_SESSION_NEW},{"ÖFFNEN",PA_SESSION_OPEN},
+    {"SPEICHERN",PA_SESSION_SAVE},{"SPEICHERN ALS",PA_SESSION_SAVE_AS},
+};
+static PieItem SIMPLE_MEDIA_ITEMS[] = {
+    {"AUTO",PA_MEDIA_AUTO},{"480P",PA_MEDIA_480},{"720P",PA_MEDIA_720},{"ORIGINAL",PA_MEDIA_ORIGINAL},
+};
+template<size_t N> static constexpr int pie_count(PieItem (&)[N]){return int(N);}
+
 // Separater konzentrischer Editor-Pie fuer Trigger und Startpunkte.
 // Keine Aenderung am bestehenden Layer-/ESP-Pie.
 struct MarkerPie {
@@ -1385,6 +1471,8 @@ struct Window {
     bool          isTimelineTool = false; // globaler Zeitleisten-Editor ohne Projektionsausgang
     float         toolUiScale=1.f; // SDL-physikalische Pixel / Werkzeug-Layout-Koordinaten
     bool          outputEnabled = true; // v1.2: AUS blendet Ausgang aus, loescht NIE seine Medien
+    bool          projectionLockWarning = false; // transient, per output, not stored
+    uint32_t      projectionLockWarningTick = 0;
     bool          projectionLocked = false; // Schloss im O-Menue: Quelle gegen Verschieben/Zoom/Drehen schuetzen
     bool          edgeMaskEnabled = false; // Physical projector-output feather, independent of media masks
     float         edgeMask[4]{.08f,.08f,.08f,.08f}; // left/right/top/bottom fractions, each 0..0.35
@@ -1409,6 +1497,11 @@ struct Window {
     uint32_t      toolGroups=0; // unfolded dropdowns in the active control panel
     float         toolScroll=0.f;
     int           toolMaxHeight=720;
+    bool          toolManualHeight=false;
+    int           toolExpectedHeight=0;
+    bool          toolResizeActive=false;
+    float         toolResizeX=0,toolResizeY=0;
+    int           toolResizeW=0,toolResizeH=0;
     int           toolDragging=-1;
     int           toolLfoHandle=0; // 0=lower endpoint, 1=upper endpoint
     int           toolPendingShutdown=0;
@@ -1417,7 +1510,9 @@ struct Window {
 
     bool          timelinePinned=true; // Werkzeugfenster schwebt standardmaessig oben
     bool          timelineSourcesOpen=false; // QUELLEN-Dropdown (unabhaengig von ZEITLEISTE)
+    bool          timelineTriggersOpen=false;
     bool          timelineSectionOpen=true; // ZEITLEISTE-Dropdown
+    uint64_t      timelineSourceMenu=0; // source group, not row index
     int           timelineSourceScroll=0; // Scroll-Position bei mehr als 6 Quellen
     int           timelineSourceDragFrom=-1; // greifbarer Index der Quellreihenfolge
     int           timelineSourceDragTo=-1;
@@ -1450,6 +1545,7 @@ struct Window {
     MarkerPie     markerPie;
     // The top-level radial menu is built for the layer under the mouse.
     // Store its slices per window: the pie level holds a pointer to this array.
+    std::vector<PieItem> rootPieItems; // own the root independently from dynamic submenu storage
     std::vector<PieItem> sourcePieItems;
     std::vector<PieItem> modulePieItems;
     // Explicit selection even for completely covered or invisible sources.
@@ -1525,7 +1621,7 @@ struct Window {
     GLint uBlurCache=-1,uBlurCached=-1,uBlurPrepass=-1,uBlurStep=-1,uBlurSigma=-1;
     GLuint        program = 0;
     GLint         uTex = -1, uTexU = -1, uTexV = -1, uIsYUV = -1;
-    GLint         uBrightness = -1, uSaturation = -1;
+    GLint         uBrightness = -1, uContrast = -1, uHighlights = -1, uSaturation = -1;
     GLint         uInvert = -1, uAlpha = -1, uBlur = -1, uBlurMip = -1;
     GLint         uLumaMode = -1, uLumaThreshold = -1, uLumaSoftness = -1;
     GLint         uLumaBlack = -1, uLumaWhite = -1;
@@ -1555,7 +1651,7 @@ static int g_globalPaintColor=1;
 static float g_globalPaintRadius=18.f;
 static const char* g_testSlogan="What a propper Mopper!";
 static void next_test_slogan(){
- static const char* slogans[]={"What a propper Mopper!","Look Mum, a Mopper!","Make MOP, not war.","Born to MOP.","The MOP side of the moon.","MOP happens.","Less talk, more MOP.","MOP me if you can.","A Mopper in the dark.","All you need is MOP.","Keep calm and MOP on.","To MOP or not to MOP.","Ceci n'est pas un MOP.","No MOP, no glory.","MOP responsibly.","The art of Mopping.","The joy of Mopping.","Mopping in the name of.","Mopper than ever.","Mopping without borders.","The Mopper strikes back.","A whole lotta Mopping.","In Mopping we trust.","No time to stop Mopping.","One Mopper to rule them all.","Who's afraid of the big bad Mopper?","Mopping is a form of thinking.","Meanwhile, someone is Mopping.","A Mopper's guide to the galaxy.","Mopping after midnight.","The unbearable lightness of Mopping.","Mopper at work.","Mopping in progress.","Never underestimate a Mopper.","Mopping is not a crime.","The Mopper formerly known as MOP.","Somewhere over the Mopper.","Mopping on the moon.","Fear and Mopping.","A fistful of Moppers.","Mopping against the machine.","Much ado about Mopping.","The good, the bad and the Mopper.","Mopping for a better tomorrow.","This is not a Mopper.","Mopper on the loose.","Every picture needs a Mopper.","Mopping is believing.","May the Mopper be with you.","The secret life of Moppers.","Mopping the impossible.","A little less conversation, more Mopping.","Mopping outside the box.","No pixels were harmed in the Mopping.","Mopper in residence.","Mopping with feeling.","Mopping through space and time.","The last Mopper standing.","Do Androids dream of Mopping?","Mopping is a serious business."};
+ static const char* slogans[]={"What a propper Mopper!","Look Mum, a Mopper!","Make MOP, not war.","Born to MOP.","The MOP side of the moon.","MOP happens.","Less talk, more MOP.","MOP me if you can.","A Mopper in the dark.","All you need is MOP.","Keep calm and MOP on.","To MOP or not to MOP.","Ceci n'est pas un MOP.","No MOP, no glory.","MOP responsibly.","The art of Mopping.","The joy of Mopping.","Mopping in the name of.","Mopper than ever.","Mopping without borders.","The Mopper strikes back.","A whole lotta Mopping.","In Mopping we trust.","No time to stop Mopping.","One Mopper to rule them all.","Who's afraid of the big bad Mopper?","Mopping is a form of thinking.","Meanwhile, someone is Mopping.","A Mopper's guide to the galaxy.","Mopping after midnight.","The unbearable lightness of Mopping.","Mopper at work.","Mopping in progress.","Never underestimate a Mopper.","Mopping is not a crime.","The Mopper formerly known as MOP.","Somewhere over the Mopper.","Mopping on the moon.","Fear and Mopping.","A fistful of Moppers.","Mopping against the machine.","Much ado about Mopping.","The good, the bad and the Mopper.","Mopping for a better tomorrow.","This is not a Mopper.","Mopper on the loose.","Every picture needs a Mopper.","Mopping is believing.","May the Mopper be with you.","The secret life of Moppers.","Mopping the impossible.","A little less conversation, more Mopping.","Mopping outside the box.","No pixels were harmed in the Mopping.","Mopper in residence.","Mopping with feeling.","Mopping through space and time.","The last Mopper standing.","Do Androids dream of Mopping?","Mopping is a serious business.","All shades of Mopper","Go ahead, mop my day.","We are gonna need a bigger mop.","You can't handle the Mop!","Nobody puts Mopper in a corner.","I love the smell of Mopping in the morning.","Here's looking at you, Mop."};
  static int last=-1; constexpr int n=sizeof(slogans)/sizeof(*slogans); static std::mt19937 rng(static_cast<unsigned>(SDL_GetPerformanceCounter())); int i=std::uniform_int_distribution<int>(0,n-1)(rng); while(i==last)i=std::uniform_int_distribution<int>(0,n-1)(rng);last=i;g_testSlogan=slogans[i];
 }
 static bool g_testPattern=false; // Testbild nur Anzeige, kein gespeicherter Layer
@@ -1618,8 +1714,14 @@ static bool g_remoteQrDismissClick=false;
 static bool g_remoteQrWaitForRelease=false;
 static Uint32 g_remoteQrWindow=0; // Window under the QR/cursor; not a new display
 static uint64_t g_remoteSelectedGroup=0; // Local UI and browser use the same source objects.
+static uint64_t g_editorSelectedGroup=0; // exactly one logical selection across all outputs
 static uint64_t g_remoteImportRevision=0;
 static std::string g_remoteImportMessage;
+static std::string g_remotePowerRequest,g_remotePowerMessage;
+static uint64_t g_remotePowerRevision=0;
+static std::vector<std::string> g_remoteImportQueue;
+static std::map<std::string,std::string> g_remoteImportResults;
+static uint32_t g_remoteLastImport=0;
 // Coordinate-level undo/redo (geometry only, independent from paint undo).
 static void layout_capture_undo();
 static void layout_undo();
@@ -1638,7 +1740,9 @@ static std::weak_ptr<ShaderModule> g_lastParamModule; // zuletzt aktiver Physaru
 static int g_nextShareGroup = 1;
 static uint64_t g_hostFrame = 0;
 static bool g_enableVsync=false; // multi-window default off; --vsync for testing
-static int g_hostFpsCap=60;       // render pacing; does NOT limit GPU simulation config
+static bool g_touchEnabled=[](){std::ifstream f(pm_project::config()/"touchscreen");int n=1;return !(f>>n)||n!=0;}();
+static int g_fpsMode=pm_project::fps_mode();
+static int g_hostFpsCap=pm_project::effective_fps(g_fpsMode);       // render pacing; does NOT limit GPU simulation config
 // GL-Sync-Objekte sind share-group-weit verfuegbar (OpenGL 3.2+).
 // Dynamisch geladen, damit die alten nicht-GPU-Module weiter funktionieren.
 using PMGLSync=void*;
@@ -1666,9 +1770,17 @@ static void load_gl_sync() {
     if(!g_pmDeleteSync)g_pmDeleteSync=reinterpret_cast<PMDeleteSyncProc>(SDL_GL_GetProcAddress("glDeleteSync"));
     if(!g_pmClientWaitSync)g_pmClientWaitSync=reinterpret_cast<PMClientWaitSyncProc>(SDL_GL_GetProcAddress("glClientWaitSync"));
 }
+#include "pm_remote_preview.h"
+static std::map<SDL_GLContext,pm_remote_preview::Capture> g_remotePreviews;
+static uint32_t g_remotePreviewTarget=0;
+static std::string g_remotePreviewPath;
+static uint32_t g_remotePreviewLease=0;
+static int g_remotePreviewMode=0;
+static bool g_remoteEditCursorSuppressed=false; // Remote EDIT is not local pointer activity
 static bool g_editMode = false;   // Start im Praesentationsmodus
 struct PMMediaAdvice { std::string name; std::string detail; bool warning=false; };
 static std::vector<PMMediaAdvice> g_mediaAdvice;
+static std::vector<std::string> g_mediaStatus;
 static int g_mediaWarnings=0;
 static int pm_media_advice_level(){return !g_editMode || g_mediaAdvice.empty()?0:(g_mediaWarnings?2:1);}
 static bool pm_media_local_video(const Layer& l){
@@ -1694,7 +1806,17 @@ static std::vector<pm_fft::Marker> g_fftMarkers;
 static bool g_fftEnabled=false;
 static int g_fftSelected=-1,g_fftDrag=0; // 1 marker, 2/3 band edges
 static bool g_fftDropdown=false,g_fftTrashHover=false;
-static std::vector<int> g_fftEvents;
+struct PMOutEvent {int id; bool local=true, radio=false; uint64_t origin=0; int target=-1;};
+static std::vector<PMOutEvent> g_fftEvents;
+#include "pm_timeline_triggers.h"
+#include "pm_remote_timeline.h"
+static std::map<uint64_t,pm_tl::Track> g_tlTracks;
+static int g_tlSelected=-1;
+static uint64_t g_tlSelectedGroup=0;
+static bool g_tlDragging=false,g_tlDrop=false,g_tlDropdown=false;
+static int g_manualId=1,g_manualTarget=-1;static bool g_manualDropdown=false;
+static bool g_fftTargetDropdown=false,g_manualTargetDropdown=false,g_tlTargetDropdown=false;
+
 static bool g_micTrigger = false;  // true = mindestens eine per MIC abonnierte Ebene
 static bool g_remoteMicPreview = false; // capture only while remote MIC meter is open
 static SDL_AudioDeviceID g_micDevice=0;
@@ -1734,7 +1856,7 @@ static void mic_poll(){
     const Uint32 got=SDL_DequeueAudio(g_micDevice,samples,take);
     if(!got)return;
     const int n=int(got/sizeof(int16_t));double sum=0.0;
-    if(g_fftEnabled)g_fft.feed(samples,n,[]{const uint32_t now=SDL_GetTicks();for(int i=0;i<int(g_fftMarkers.size());++i){auto& m=g_fftMarkers[i];if(g_fftDrag && i==g_fftSelected)continue;if(pm_fft::update(m,g_fft.level(m.hz,m.width),now))g_fftEvents.push_back(m.id);}});
+    if(g_fftEnabled)g_fft.feed(samples,n,[]{const uint32_t now=SDL_GetTicks();for(int i=0;i<int(g_fftMarkers.size());++i){auto& m=g_fftMarkers[i];if(g_fftDrag && i==g_fftSelected)continue;if(pm_fft::update(m,g_fft.level(m.hz,m.width),now))g_fftEvents.push_back({m.id,m.local,m.radio,0,m.target});}});
     for(int i=0;i<n;i++){double v=double(samples[i])/32768.0;sum+=v*v;}
     float level=float(std::sqrt(sum/std::max(1,n)));
     g_micEnvelope=std::max(level,0.72f*g_micEnvelope+0.28f*level);
@@ -1791,8 +1913,56 @@ static std::atomic<bool> g_serialReconnect{false}; // F7: reopen the receiver wi
 static std::atomic<bool> g_serialRunning{false};
 static std::thread g_serialThread;
 static std::mutex  g_espMtx;
-struct EspTrig { int id; int val1; };      // val1 = Fade-Geschwindigkeit (0-255)
+struct EspTrig { int id; int val1; uint64_t origin=0; int strength=-1; bool routed=true; };
+static bool g_serialLegacy=false; // explicit opt-in for old MOPPER bridge
+static pm_meshlink::Routing esp_load_routing(){
+    pm_meshlink::Routing r;
+    std::ifstream f(pm_project::config()/"esp-routing");
+    int n=1,global=1,mic=1,others=0,target=0;
+    if(f>>n>>global>>mic>>others>>target && pm_meshlink::valid_instance(n) &&
+       (target==pm_meshlink::target_event||target==pm_meshlink::target_global)){
+        r.instance=n;r.global=global!=0;r.mic=mic!=0;r.other_events=others!=0;r.default_target=target;
+    }else{
+        std::ifstream old(pm_project::config()/"esp-function");int fn=70;
+        if(old>>fn && fn==0)r.default_target=pm_meshlink::target_global;
+    }
+    return r;
+}
+static pm_meshlink::Routing g_meshRouting=esp_load_routing();
+
+static std::atomic<bool> g_bridgeReady{false};
+static std::atomic<bool> g_serialConnected{false};
+struct EspTx {int id;int function;};
+static std::vector<EspTx> g_espTx;
+static pm_esp::Traffic g_espTraffic;
+static void esp_send_id(int id,int target=pm_meshlink::target_default){
+    if(id<1||id>30)return;
+    std::lock_guard<std::mutex> lock(g_espMtx);
+    const int fn=g_serialLegacy?-1:g_meshRouting.send_fn(target);
+    if(g_bridgeReady.load() && g_espTx.size()<64){
+        g_espTx.push_back({id,fn});
+        g_espTraffic.add(pm_esp::Kind::TxPending,id,0,SDL_GetTicks(),fn);
+        fprintf(stderr,"[ESP-TX] ID %d FN %d in Sendewarteschlange\n",id,fn);
+    }else{
+        g_espTraffic.add(pm_esp::Kind::TxError,id,0,SDL_GetTicks(),fn);
+        fprintf(stderr,"[ESP-TX] ID %d nicht gesendet (USB offline oder Queue voll)\n",id);
+    }
+}
+static void esp_clear_tx_locked(){
+    for(const auto& e:g_espTx)g_espTraffic.add(pm_esp::Kind::TxError,e.id,0,SDL_GetTicks(),e.function);
+    g_espTx.clear();
+}
 static std::vector<EspTrig> g_espTriggerQueue; // empfangene Trigger, im Main-Loop verarbeitet
+
+static bool esp_save_routing(const pm_meshlink::Routing& r){
+    const std::string value=std::to_string(r.instance)+" "+std::to_string(r.global)+" "+
+        std::to_string(r.mic)+" "+std::to_string(r.other_events)+" "+std::to_string(r.default_target);
+    if(!pm_project::save_setting("esp-routing",value))return false;
+    std::lock_guard<std::mutex> lock(g_espMtx);
+    if(g_meshRouting.instance!=r.instance){esp_clear_tx_locked();g_espTriggerQueue.clear();}
+    g_meshRouting=r;
+    return true;
+}
 
 static std::string find_serial_port() {
     if(!g_serialPort.empty()) return g_serialPort;
@@ -1825,6 +1995,7 @@ static void serial_session(int fd) {
     if(tcsetattr(fd,TCSANOW,&tio)<0) {
         fprintf(stderr,"[ESP-Serial] tcsetattr: %s\n",strerror(errno));return;
     }
+    g_serialConnected=true;
     tcflush(fd,TCIFLUSH);
     if(g_serialReset) {
         // A hardware reset is opt-in: DTR pulses can interrupt installations.
@@ -1838,29 +2009,69 @@ static void serial_session(int fd) {
             fprintf(stderr,"[ESP-Serial] DTR-Puls (--serial-reset), Empfaenger startet ggf. neu\n");
         }
     }
-    fprintf(stderr,"[ESP-Serial] RAW 115200 8N1, VMIN=1; empfange Zeilen 'ID N' / 'val1 N'\n");
-    std::string lineBuf;
+    fprintf(stderr,"[ESP-Serial] RAW 115200 8N1 | %s\n",g_serialLegacy?"Legacy MOPPER Bridge":"meshLINK 8 Byte");
+    g_bridgeReady=false;
+    {std::lock_guard<std::mutex> lock(g_espMtx);esp_clear_tx_locked();}
+    std::string lineBuf, tx;
+    pm_meshlink::Parser meshParser;
+    const uint32_t connectedAt=SDL_GetTicks();
+    uint32_t lastPing=connectedAt-2000u,lastPong=connectedAt;
     int pendingId=-1;
+    EspTx inFlight{-1,-1};
     int linesShown=0, dumpsShown=0;
-    time_t lastRx=time(nullptr),lastIdleLog=lastRx;
     char buf[256];
-    while(g_serialRunning.load() && !g_serialReconnect.load()) {
-        fd_set fds;FD_ZERO(&fds);FD_SET(fd,&fds);
-        struct timeval tv={1,0};
-        int sel=select(fd+1,&fds,nullptr,nullptr,&tv);
-        if(sel<0){if(errno==EINTR)continue;fprintf(stderr,"[ESP-Serial] select: %s\n",strerror(errno));break;}
-        if(sel==0) {
-            time_t now=time(nullptr);
-            if(now-lastRx>=12 && now-lastIdleLog>=12) {
-                fprintf(stderr,"[ESP-Serial] Keine Bytes seit %lds; pruefe Sender, D1, Port %s\n",long(now-lastRx),g_serialPort.empty()?"(auto)":g_serialPort.c_str());
-                lastIdleLog=now;
-            }
-            continue;
+    auto failInFlight=[&](){
+        if(inFlight.id>0){
+            std::lock_guard<std::mutex> lock(g_espMtx);
+            g_espTraffic.add(pm_esp::Kind::TxError,inFlight.id,0,SDL_GetTicks(),inFlight.function);
         }
+        inFlight={-1,-1};
+    };
+    while(g_serialRunning.load() && !g_serialReconnect.load()) {
+        const uint32_t nowTick=SDL_GetTicks();
+        if(g_serialLegacy){
+            if(g_bridgeReady.load()&&nowTick-lastPong>6000u){
+                g_bridgeReady=false;failInFlight();
+                std::lock_guard<std::mutex> lock(g_espMtx);esp_clear_tx_locked();tx.clear();
+            }
+            if(tx.empty() && nowTick-lastPing>=2000u){tx="MOPPER_PING\n";lastPing=nowTick;}
+        }else if(!g_bridgeReady.load() && nowTick-connectedAt>=1500u){
+            // USB open, not proof of firmware or RF reception. Allow boot after open.
+            g_bridgeReady=true;
+            fprintf(stderr,"[ESP-Serial] meshLINK USB schreibbereit (keine Funkquittung)\n");
+        }
+        if(tx.empty() && g_bridgeReady.load()){
+            std::lock_guard<std::mutex> lock(g_espMtx);
+            if(!g_espTx.empty()){
+                inFlight=g_espTx.front();g_espTx.erase(g_espTx.begin());
+                tx=g_serialLegacy?"TX "+std::to_string(inFlight.id)+"\n":
+                    pm_meshlink::encode(inFlight.id,inFlight.function);
+            }
+        }
+        fd_set fds,wfds;FD_ZERO(&fds);FD_SET(fd,&fds);FD_ZERO(&wfds);if(!tx.empty())FD_SET(fd,&wfds);
+        struct timeval tv={0,20000};
+        int sel=select(fd+1,&fds,&wfds,nullptr,&tv);
+        if(sel<0){if(errno==EINTR)continue;fprintf(stderr,"[ESP-Serial] select: %s\n",strerror(errno));break;}
+        if(sel==0)continue;
+        if(FD_ISSET(fd,&wfds)&&!tx.empty()){
+            const auto n=write(fd,tx.data(),tx.size());
+            if(n>0){
+                tx.erase(0,size_t(n));
+                if(tx.empty()&&inFlight.id>0){
+                    if(!g_serialLegacy){
+                        std::lock_guard<std::mutex> lock(g_espMtx);
+                        g_espTraffic.add(pm_esp::Kind::TxUsb,inFlight.id,0,SDL_GetTicks(),inFlight.function);
+                        fprintf(stderr,"[ESP-TX] ID %d FN %d an USB geschrieben (keine Funkquittung)\n",inFlight.id,inFlight.function);
+                    }
+                    inFlight={-1,-1};
+                }
+            }
+            else if(n<0&&errno!=EAGAIN&&errno!=EINTR)break;
+        }
+        if(!FD_ISSET(fd,&fds))continue;
         int n=read(fd,buf,sizeof(buf));
         if(n==0){fprintf(stderr,"[ESP-Serial] EOF / USB entfernt\n");break;}
         if(n<0){if(errno==EINTR||errno==EAGAIN)continue;fprintf(stderr,"[ESP-Serial] read: %s\n",strerror(errno));break;}
-        lastRx=time(nullptr);
         if(dumpsShown<2) {
             fprintf(stderr,"[ESP-Serial] Bytes (%d):",n);
             for(int i=0;i<std::min(n,32);i++)fprintf(stderr," %02X",(unsigned char)buf[i]);
@@ -1869,6 +2080,20 @@ static void serial_session(int fd) {
         }
         for(int i=0;i<n;i++) {
             char c=buf[i];
+            if(!g_serialLegacy){
+                pm_meshlink::Packet packet;
+                if(meshParser.feed(c,SDL_GetTicks(),packet)){
+                    const int id=packet[0],fn=packet[1],fade=pm_meshlink::fade(packet);
+                    std::lock_guard<std::mutex> lock(g_espMtx);
+                    if(!pm_meshlink::video_accepts(packet))continue;
+                    const bool routed=g_meshRouting.accepts(packet);
+                    g_espTraffic.add(pm_esp::Kind::Rx,id,packet[2],SDL_GetTicks(),fn);
+                    if(g_espTriggerQueue.size()<256)
+                        g_espTriggerQueue.push_back({id,fade,0,pm_meshlink::strength(packet),routed});
+                    fprintf(stderr,"[ESP-RX] ID %d FN %d val1 %d\n",id,fn,int(packet[2]));
+                }
+                continue;
+            }
             if(c=='\n'||c=='\r') {
                 if(lineBuf.empty())continue;
                 // Make the first lines visible to distinguish missing bytes from
@@ -1877,19 +2102,25 @@ static void serial_session(int fd) {
                     fprintf(stderr,"[ESP-Serial] RAW: %s\n",lineBuf.c_str());
                     ++linesShown;
                 }
-                if(lineBuf.compare(0,3,"ID ")==0) {
+                if(lineBuf=="MOPPER_BRIDGE 1"){lastPong=SDL_GetTicks();g_bridgeReady=true;}
+                else if(lineBuf.compare(0,3,"ID ")==0) {
                     pendingId=atoi(lineBuf.c_str()+3);
                 } else if(lineBuf.compare(0,5,"val1 ")==0 && pendingId>=1 && pendingId<=30) {
                     int val1=atoi(lineBuf.c_str()+5);
                     fprintf(stderr,"[ESP-Serial] -> ID %d val1 %d\n",pendingId,val1);
                     std::lock_guard<std::mutex> lk(g_espMtx);
-                    g_espTriggerQueue.push_back({pendingId,val1});
+                    g_espTraffic.add(pm_esp::Kind::Rx,pendingId,std::clamp(val1,0,255),SDL_GetTicks());
+                    if(g_espTriggerQueue.size()<256)g_espTriggerQueue.push_back({pendingId,std::clamp(val1,0,255)});
                     pendingId=-1;
+                } else if(lineBuf.rfind("TX_",0)==0){
+                    std::lock_guard<std::mutex> lk(g_espMtx);
+                    g_espTraffic.ack(lineBuf.c_str(),SDL_GetTicks());
                 }
                 lineBuf.clear();
             } else if(lineBuf.size()<96 && (unsigned char)c>=32) lineBuf+=c;
         }
     }
+    failInFlight();
 }
 
 // Aussen-Schleife: Port suchen, oeffnen, bedienen; bei Abzug automatisch neu verbinden.
@@ -1903,18 +2134,18 @@ static void serial_thread_func() {
                 usleep(100000);  // 1s in 100ms-Schritten (schnelles Beenden moeglich)
             continue;
         }
-        int fd = open(port.c_str(), O_RDONLY | O_NOCTTY | O_NONBLOCK);
+        int fd = open(port.c_str(), O_RDWR | O_NOCTTY | O_NONBLOCK);
         if (fd < 0) {
             static int errCount=0; if(++errCount%10==1)fprintf(stderr,"[ESP-Serial] Oeffnen %s: %s\n",port.c_str(),strerror(errno));
             usleep(500000);
             continue;
         }
-        // Blocking wieder aktivieren (nach erfolgreichem open)
-        int fl = fcntl(fd, F_GETFL, 0);
-        fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+        // Nonblocking: TX darf weder Rendering noch RX blockieren.
         fprintf(stderr, "Serial: verbunden mit %s (115200 baud)\n", port.c_str());
         announced = true;
         serial_session(fd);
+        g_serialConnected=false;g_bridgeReady=false;
+        {std::lock_guard<std::mutex> lock(g_espMtx);esp_clear_tx_locked();}
         close(fd);
         g_serialReconnect.store(false);
         if (g_serialRunning.load())
@@ -2098,6 +2329,8 @@ static double layer_get(Layer& l, SliderField f) {
     case SF_FADE_OUT:       return l.fadeOut;
     case SF_MIC_THRESHOLD:  return l.micThreshold>=0.f ? l.micThreshold : g_micThreshold;
     case SF_BRIGHTNESS:     return l.brightness;
+    case SF_CONTRAST:       return l.contrast;
+    case SF_HIGHLIGHTS:     return l.highlights;
     case SF_SATURATION:     return l.saturation;
     case SF_BLUR_STRENGTH:  return l.blurStrength;
     case SF_BLUR_START:     return l.blurStart;
@@ -2144,6 +2377,8 @@ static void layer_set(Layer& l, SliderField f, double v) {
     case SF_FADE_IN:        l.fadeIn = v; break;
     case SF_FADE_OUT:       l.fadeOut = v; break;
     case SF_MIC_THRESHOLD:  l.micThreshold = std::clamp(float(v),.01f,.4f); l.micAbove=false; break;
+    case SF_HIGHLIGHTS:     l.highlights=std::clamp(v,0.0,3.0); break;
+    case SF_CONTRAST:       l.contrast = std::abs(v)<.012?0.0:std::clamp(v,-1.0,1.0); break;
     case SF_BRIGHTNESS:     l.brightness = std::abs(v)<.012?0.0:std::clamp(v,-1.0,1.0); break;
     case SF_SATURATION:     l.saturation = v; break;
     case SF_BLUR_STRENGTH:  l.blurStrength = std::clamp(v,0.0,1.0); break;
@@ -2180,9 +2415,54 @@ static double slider_dynamic_max(Layer& l, SliderField f) {
 // The old heuristic inferred I420 padding from GstBuffer.size and produced
 // diagonal distortions on e.g. 850x854 H264 video on Raspberry Pi 4.
 // Normalize ONCE in the existing decoder callback; GL receives tight planes.
+// Raspberry Pi libav direct rendering can couple the codec's allocation
+// dimensions to the negotiated visible dimensions.  Use the decoder's own
+// allocation/copy path on ARM; desktop behavior stays unchanged by default.
+// This intentionally does not alter rank, decoder selection or file geometry.
+static bool pm_video_safe_decoder(){
+    const char* v=std::getenv("MAPPER_VIDEO_DIRECT_RENDERING");
+    if(v && std::strcmp(v,"1")==0)return false;
+    if(v && std::strcmp(v,"0")==0)return true;
+#if defined(__aarch64__) || defined(__arm__)
+    return true;
+#else
+    return false;
+#endif
+}
+static void pm_video_decoder_added(GstBin*,GstBin*,GstElement* element,gpointer user){
+    auto& media=*static_cast<SharedMediaSource*>(user);
+    GstElementFactory* factory=gst_element_get_factory(element);
+    if(!factory)return;
+    const char* name=gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(factory));
+    if(!name || std::strncmp(name,"avdec_",6)!=0)return;
+    GParamSpec* prop=g_object_class_find_property(G_OBJECT_GET_CLASS(element),"direct-rendering");
+    if(!prop || !(prop->flags&G_PARAM_WRITABLE) || !(prop->flags&G_PARAM_READABLE) || G_PARAM_SPEC_VALUE_TYPE(prop)!=G_TYPE_BOOLEAN)return;
+    const bool safe=pm_video_safe_decoder();
+    if(safe)g_object_set(element,"direct-rendering",FALSE,nullptr);
+    gboolean actual=FALSE;g_object_get(element,"direct-rendering",&actual,nullptr);
+    fprintf(stderr,"[Video-Decoder] %s | %s | direct-rendering=%s\n",
+            media.videoDiagnosticName.c_str(),name,actual?"AN":"AUS");
+}
+// Do not mutate metadata owned by the decoder. A small positive padding
+// with unchanged format and zero crop origin can be mapped at its actual
+// dimensions and copied row-wise to the negotiated visible image.
+static pm_video::MetaAction pm_video_meta_action(const GstVideoInfo& info,GstBuffer* buffer){
+    const GstVideoMeta* meta=gst_buffer_get_video_meta(buffer);
+    if(!meta)return pm_video::MetaAction::Match;
+    const GstVideoCropMeta* crop=gst_buffer_get_video_crop_meta(buffer);
+    return pm_video::meta_action(GST_VIDEO_INFO_WIDTH(&info),GST_VIDEO_INFO_HEIGHT(&info),
+        meta->width,meta->height,meta->format==GST_VIDEO_INFO_FORMAT(&info),
+        meta->n_planes==GST_VIDEO_INFO_N_PLANES(&info),!crop || (!crop->x && !crop->y));
+}
+static void pm_video_drop_report(const std::string& source,std::atomic<uint64_t>& count){
+    const auto n=count.fetch_add(1,std::memory_order_relaxed)+1;
+    if(n<=3 || n%256==0)fprintf(stderr,"[Video-Meta] %s | Bild nicht lesbar, uebersprungen (#%llu)\n",
+        source.c_str(),(unsigned long long)n);
+}
 static bool pm_unpack_video_sample(GstSample* sample, int& w, int& h,
                                    bool& isYuv, std::vector<uint8_t>& out,
-                                   bool logOnce=false) {
+                                   bool logOnce=false,const std::string* source=nullptr,
+                                   std::atomic<uint64_t>* paddingCount=nullptr) {
     GstCaps* caps=sample ? gst_sample_get_caps(sample) : nullptr;
     GstBuffer* buffer=sample ? gst_sample_get_buffer(sample) : nullptr;
     GstVideoInfo info;
@@ -2195,7 +2475,21 @@ static bool pm_unpack_video_sample(GstSample* sample, int& w, int& h,
                            gst_video_format_to_string(fmt));
         return false;
     }
-    GstVideoFrame vf;
+    // Final validation before mapping. Keep w/h from caps, but map using allocation
+    // dimensions when padding is present; never pass inconsistent dims.
+    const GstVideoMeta* meta=gst_buffer_get_video_meta(buffer);
+    const auto action=pm_video_meta_action(info,buffer);
+    if(action==pm_video::MetaAction::Drop)return false;
+    if(action==pm_video::MetaAction::Padded){
+        if(paddingCount){
+            const auto n=paddingCount->fetch_add(1,std::memory_order_relaxed)+1;
+            if(n<=3 || n%256==0)fprintf(stderr,
+                "[Video-Meta] %s | Caps %dx%d | Meta %ux%u | Padding beruecksichtigt (#%llu)\n",
+                source?source->c_str():"?",w,h,meta->width,meta->height,(unsigned long long)n);
+        }
+        info.width=meta->width;info.height=meta->height;
+    }
+    GstVideoFrame vf{};
     if(!gst_video_frame_map(&vf,&info,buffer,GST_MAP_READ))return false;
     isYuv=(fmt==GST_VIDEO_FORMAT_I420);
     const size_t yBytes=static_cast<size_t>(w)*h;
@@ -2203,22 +2497,19 @@ static bool pm_unpack_video_sample(GstSample* sample, int& w, int& h,
     const size_t uvBytes=static_cast<size_t>(uvW)*uvH;
     const size_t nbytes=isYuv ? yBytes+uvBytes*2 : yBytes*4;
     out.resize(nbytes);
+    auto copy=[&](uint8_t* dst,int plane,int rowBytes,int rows){
+        const auto* data=static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&vf,plane));
+        const int stride=GST_VIDEO_FRAME_PLANE_STRIDE(&vf,plane);
+        const GstMapInfo& map=vf.map[meta?plane:0];
+        return pm_video::plane_in_map(data,stride,rowBytes,rows,map.data,map.size) &&
+            pm_video::copy_plane_tight(dst,data,stride,rowBytes,rows);
+    };
     bool ok=true;
-    if(isYuv) {
-        ok=pm_video::copy_plane_tight(out.data(),
-            static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&vf,0)),
-            GST_VIDEO_FRAME_PLANE_STRIDE(&vf,0),w,h);
-        ok=ok && pm_video::copy_plane_tight(out.data()+yBytes,
-            static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&vf,1)),
-            GST_VIDEO_FRAME_PLANE_STRIDE(&vf,1),uvW,uvH);
-        ok=ok && pm_video::copy_plane_tight(out.data()+yBytes+uvBytes,
-            static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&vf,2)),
-            GST_VIDEO_FRAME_PLANE_STRIDE(&vf,2),uvW,uvH);
-    } else {
-        ok=pm_video::copy_plane_tight(out.data(),
-            static_cast<const uint8_t*>(GST_VIDEO_FRAME_PLANE_DATA(&vf,0)),
-            GST_VIDEO_FRAME_PLANE_STRIDE(&vf,0),w*4,h);
-    }
+    if(isYuv){
+        ok=copy(out.data(),0,w,h) &&
+           copy(out.data()+yBytes,1,uvW,uvH) &&
+           copy(out.data()+yBytes+uvBytes,2,uvW,uvH);
+    }else ok=copy(out.data(),0,w*4,h);
     if(logOnce)fprintf(stderr,
         "[Video] %dx%d %s: stride=[%d,%d,%d], %s, Ausgabe tight=%zu Bytes\n",
         w,h,isYuv?"I420":"RGBA",
@@ -2236,9 +2527,9 @@ static GstFlowReturn on_new_sample(GstElement* sink, gpointer user) {
     if(!sample)return GST_FLOW_ERROR;
     int w=0,h=0;bool yuv=false;std::vector<uint8_t> pixels;
     const bool logOnce=!layer->yuvLogged;
-    const bool ok=pm_unpack_video_sample(sample,w,h,yuv,pixels,logOnce);
+    const bool ok=pm_unpack_video_sample(sample,w,h,yuv,pixels,logOnce,&layer->source,&layer->videoPaddedFrames);
     gst_sample_unref(sample);
-    if(!ok)return GST_FLOW_ERROR;
+    if(!ok){pm_video_drop_report(layer->source,layer->videoDroppedFrames);return GST_FLOW_OK;}
     {
         std::lock_guard<std::mutex> lk(layer->frame.mtx);
         layer->frame.width=w;layer->frame.height=h;
@@ -2256,8 +2547,9 @@ static GstFlowReturn on_shared_preroll(GstElement* sink, gpointer user) {
     GstSample* sample=gst_app_sink_pull_preroll(GST_APP_SINK(sink));
     if(!sample)return GST_FLOW_OK;
     int w=0,h=0;bool yuv=false;std::vector<uint8_t> pixels;
-    const bool ok=pm_unpack_video_sample(sample,w,h,yuv,pixels);
+    const bool ok=pm_unpack_video_sample(sample,w,h,yuv,pixels,false,&media->videoDiagnosticName,&media->videoPaddedFrames);
     gst_sample_unref(sample);
+    if(!ok)pm_video_drop_report(media->videoDiagnosticName,media->videoDroppedFrames);
     if(ok && media->mappingStill.load(std::memory_order_acquire)){
         media->decoded.publish(w,h,yuv,std::move(pixels));
         media->serial.fetch_add(1,std::memory_order_release);
@@ -2270,9 +2562,9 @@ static GstFlowReturn on_shared_sample(GstElement* sink, gpointer user) {
     if(!sample)return GST_FLOW_ERROR;
     int w=0,h=0;bool yuv=false;std::vector<uint8_t> pixels;
     const bool logOnce=!media->loggedYuv;
-    const bool ok=pm_unpack_video_sample(sample,w,h,yuv,pixels,logOnce);
+    const bool ok=pm_unpack_video_sample(sample,w,h,yuv,pixels,logOnce,&media->videoDiagnosticName,&media->videoPaddedFrames);
     gst_sample_unref(sample);
-    if(!ok)return GST_FLOW_ERROR;
+    if(!ok){pm_video_drop_report(media->videoDiagnosticName,media->videoDroppedFrames);return GST_FLOW_OK;}
     // Moves bytes into a published immutable frame. No decoder-thread lock is
     // held during subsequent per-projector OpenGL uploads or influence analysis.
     media->decoded.publish(w,h,yuv,std::move(pixels));
@@ -3890,7 +4182,7 @@ static void pm_blob_filter_properties(GstElement* f, const Layer& l){
         g_object_set(f,"worm-count",l.blobWormCount,"worm-connect",l.blobWormConnect,"worm-random",l.blobWormRandom,"worm-taper",l.blobWormTaper,"worm-branch",l.blobWormBranch,"worm-grow",l.blobWormGrow,nullptr);
 }
 
-static bool layer_init(Layer& l, const std::string& filepath) {
+static bool layer_init(Layer& l, const std::string& filepath, bool isolated=false) {
     if(!l.sourceGroup)l.sourceGroup=g_nextSourceGroup++;
     l.source = filepath;
     std::string desc;
@@ -4032,7 +4324,10 @@ static bool layer_init(Layer& l, const std::string& filepath) {
         else {
             char* abs = realpath(filepath.c_str(), nullptr);
             if (!abs) { fprintf(stderr, "Datei nicht gefunden: %s\n", filepath.c_str()); return false; }
-            uri = std::string("file://") + abs; free(abs);
+            if(isolated){
+                gchar* escaped=gst_filename_to_uri(abs,nullptr);
+                free(abs);if(!escaped)return false;uri=escaped;g_free(escaped);
+            }else {uri = std::string("file://") + abs; free(abs);}
         }
         GstElementFactory* flipFactory=gst_element_factory_find("videoflip");
         const bool autoFlip=flipFactory!=nullptr;
@@ -4053,15 +4348,18 @@ static bool layer_init(Layer& l, const std::string& filepath) {
     }
     // Identical video/camera URIs share ONE pipeline, including after a saved
     // project is reopened. Clones own only their local GL textures and quads.
-    const std::string mediaKey = (l.source.rfind("camera:blob:",0)==0)
+    const std::string mediaKey = (isolated ? filepath+"#replacement="+std::to_string(l.sourceGroup)+"-"+std::to_string(SDL_GetTicks()) : (l.source.rfind("camera:blob:",0)==0)
         ? filepath+"#blobgroup="+std::to_string(l.sourceGroup)
-        : (l.blobFxEnabled ? filepath+"#fxblobgroup="+std::to_string(l.sourceGroup) : filepath);
+        : (l.blobFxEnabled ? filepath+"#fxblobgroup="+std::to_string(l.sourceGroup) : filepath));
     auto old=g_mediaSources.find(mediaKey);
     std::shared_ptr<SharedMediaSource> media=(old!=g_mediaSources.end())?old->second.lock():nullptr;
     auto& ref=g_mediaSources[mediaKey];
     if(!media)media=ref.lock();
     if(!media){
         media=std::make_shared<SharedMediaSource>();
+        // Avoid printing credentials from camera URLs in the diagnostics.
+        media->videoDiagnosticName=pm_ip_camera::is_source(filepath)?"IP-Kamera":
+            (filepath.rfind("http",0)==0?"HTTP-Medium":filepath);
         if(l.source.rfind("camera:blob:/dev/video",0)==0){
             auto cam=pm_acquire_camera(l.source.substr(std::strlen("camera:blob:")));
             if(!cam)return false;
@@ -4103,6 +4401,10 @@ static bool layer_init(Layer& l, const std::string& filepath) {
             }),GINT_TO_POINTER(insecure?1:0));}
             gst_object_unref(decoder);
         }
+        // Configure dynamically autoplugged libav video decoders before
+        // their first state change/decoded frame, including after rebuilds.
+        g_signal_connect(media->pipeline,"deep-element-added",
+                         G_CALLBACK(pm_video_decoder_added),media.get());
         media->appsink=gst_bin_get_by_name(GST_BIN(media->pipeline),"sink");
         if(!media->appsink)return false;
         if(filepath.rfind("camera:blob:",0)==0 || l.blobFxEnabled){
@@ -4137,6 +4439,7 @@ static bool layer_init(Layer& l, const std::string& filepath) {
     return true;
 }
 static void layer_shutdown(Layer& l) {
+    l.depthRunner.reset();
     if(l.media){
         // Reference-counted media closes its pipeline after its final mapping.
         l.pipeline=nullptr;l.appsink=nullptr;l.bus=nullptr;l.media.reset();
@@ -4219,11 +4522,180 @@ static bool pm_blob_fx_toggle(Layer& selected){
 static bool timed_visual_source(const Layer& l){
     return l.isStillImage || l.source.rfind("camera:",0)==0 || pm_window::is_source(l.source);
 }
+static bool g_allPause=false;
+static bool tl_playable(const Layer& l){return l.pipeline && !l.isShader && !timed_visual_source(l)&&!pm_ip_camera::is_source(l.source);}
+// ALL PAUSE is a batch operation, not a per-frame transport lock.
+// Derive the button state from remaining globally paused sources.
+static void all_pause_apply(){
+    g_allPause=false;
+    for(Window* w:g_windows)for(Layer* l:w->layers)
+        if(tl_playable(*l)&&l->pausedByAll){g_allPause=true;return;}
+}
+static uint32_t layer_playback_tick(const Layer& l,uint32_t now){
+    return l.manualPauseActive?l.manualPauseSince:now;
+}
+static void layer_freeze_video_clock(Layer& l,uint32_t now){
+    if(!l.manualPauseActive){l.manualPauseSince=now;l.manualPauseActive=true;}
+}
+static void layer_thaw_video_clock(Layer& l,uint32_t now){
+    if(!l.manualPauseActive)return;
+    const uint32_t delta=now-l.manualPauseSince;
+    if(l.fileTriggerActive)l.fileTriggerStarted+=delta;
+    if(l.loopPauseWaiting)l.loopPauseUntil+=delta;
+    if(l.triggerWait)l.triggerWaitUntil+=delta;
+    if(l.micSwitchStart)l.micSwitchStart+=delta;
+    l.manualPauseActive=false;
+}
+static void layer_set_video_pause(Layer& l,bool pause){
+    if(!tl_playable(l))return;
+    const uint32_t now=SDL_GetTicks();
+    bool resume=false;
+    // One GStreamer decoder can feed several mapped copies. All share transport.
+    for(Window* w:g_windows)for(Layer* other:w->layers)if(other->pipeline==l.pipeline&&tl_playable(*other)){
+        other->pausedByAll=false;other->pausedBeforeAll=false;
+        if(pause)layer_freeze_video_clock(*other,now);
+        else{
+            layer_thaw_video_clock(*other,now);
+            resume|=!other->triggerWait&&!other->loopPauseWaiting&&!(other->media&&other->media->mappingStill.load());
+        }
+        other->paused=pause;
+    }
+    if(pause||resume)gst_element_set_state(l.pipeline,pause?GST_STATE_PAUSED:GST_STATE_PLAYING);
+    all_pause_apply();
+}
+static void all_pause_set(bool pause){
+    if(pause==g_allPause)return;
+    const uint32_t now=SDL_GetTicks();
+    std::map<GstElement*,bool> states;
+    for(Window* w:g_windows)for(Layer* l:w->layers)if(tl_playable(*l)){
+        if(pause){
+            // Include trigger standby and pre-existing individual pauses in the
+            // gate, but never start them as a side effect of RESUME ALL.
+            l->pausedBeforeAll=l->paused;
+            l->pausedByAll=true;
+            if(!l->paused)layer_freeze_video_clock(*l,now);
+            l->paused=true;states[l->pipeline]=false;
+        }else if(l->pausedByAll){
+            if(!l->pausedBeforeAll){
+                layer_thaw_video_clock(*l,now);
+                l->paused=false;
+                states[l->pipeline]|=!l->triggerWait&&!l->loopPauseWaiting&&!(l->media&&l->media->mappingStill.load());
+            }
+            l->pausedByAll=false;l->pausedBeforeAll=false;
+        }
+    }
+    for(auto& entry:states){
+        if(pause)gst_element_set_state(entry.first,GST_STATE_PAUSED);
+        else if(entry.second)gst_element_set_state(entry.first,GST_STATE_PLAYING);
+    }
+    all_pause_apply();
+}
+static void run_release_manual_video_pauses(){
+    all_pause_set(false);
+    std::set<GstElement*> done;
+    for(Window* w:g_windows)for(Layer* l:w->layers)
+        if(tl_playable(*l)&&l->manualPauseActive&&done.insert(l->pipeline).second)
+            layer_set_video_pause(*l,false);
+    all_pause_apply();
+}
+static void tl_emit(Layer& l, double position, bool boundary=false){
+    auto it=g_tlTracks.find(l.sourceGroup);if(it==g_tlTracks.end())return;
+    auto& t=it->second;
+    if(!tl_playable(l)||!l.visible||l.paused||l.triggerWait||l.loopPauseWaiting||l.rate<0 || (l.media&&l.media->mappingStill.load())){t.reset();return;}
+    if(g_tlDragging&&g_tlSelectedGroup==l.sourceGroup){t.reset();return;}
+    const double duration=l.currentDur>.1?l.currentDur:(l.media?l.media->cachedDur:0.0);
+    const double end=l.playtimeMax>0?(duration>0?std::min(l.playtimeMax,duration):l.playtimeMax):duration;
+    if(end<=l.playtimeStart)return;
+    const uint32_t now=SDL_GetTicks();
+    const bool clock=l.fileTriggerActive && !g_editMode;
+    if(clock)position=l.playtimeStart+pm_playback_timing::elapsed(now,l.fileTriggerStarted);
+    if(boundary && !clock && !t.valid)return;
+    if(boundary && !clock)position=end;
+    t.advance(position,l.playtimeStart,end,now,[&](pm_tl::Marker& m){
+        fprintf(stderr,"[Timeline-ID] ID %d @ %.3f s | LOKAL=%d ESP-NOW=%d D1=%d\n",m.id,m.sec,int(m.local),int(m.radio),int(g_bridgeReady.load()));
+        g_fftEvents.push_back({m.id,m.local,m.radio,l.sourceGroup,m.target});
+    },boundary&&!clock,clock);
+}
+static void tl_reset_pipeline(Layer& l,bool beginning){
+    for(Window* w:g_windows)for(Layer* other:w->layers)if(other==&l || (l.pipeline&&other->pipeline==l.pipeline)){
+        auto it=g_tlTracks.find(other->sourceGroup);if(it!=g_tlTracks.end())it->second.reset(beginning && other->rate>=0);
+    }
+}
+// Only actual finite file clips use decoder time. Every other source
+// has an independent monotonic timeline; no GStreamer seeks for live media.
+static bool tl_live(const Layer& l){return !tl_playable(l);}
+static double tl_live_duration(const Layer& l){
+    if(timed_visual_source(l))return pm_tl::cycle_seconds(l.playtimeMax,5.);
+    auto it=g_tlTracks.find(l.sourceGroup);
+    return it==g_tlTracks.end()?10.:pm_tl::cycle_seconds(it->second.cycleSeconds);
+}
+static double tl_live_position(const Layer& l){
+    auto it=g_tlTracks.find(l.sourceGroup);
+    return it==g_tlTracks.end()?0.:it->second.live.position;
+}
+static bool tl_live_media_paused(const Layer& l){
+    return l.isShader && l.shaderModule ? l.shaderModule->paused:l.paused;
+}
+static void tl_live_restart(Layer& l,uint32_t now){
+    if(l.sourceGroup && tl_live(l))g_tlTracks[l.sourceGroup].live.restart(now);
+}
+static void tl_live_seek(Layer& l,double sec){
+    if(l.sourceGroup && tl_live(l))g_tlTracks[l.sourceGroup].live.seek(sec,tl_live_duration(l),SDL_GetTicks());
+}
+static void tl_live_set_duration(Layer& l,double value){
+    value=pm_tl::cycle_seconds(value);
+    auto& t=g_tlTracks[l.sourceGroup];
+    if(timed_visual_source(l)){
+        // Same length as the existing photo/live-camera trigger visibility.
+        for(Window* w:g_windows)for(Layer* v:w->layers)if(v->sourceGroup==l.sourceGroup){
+            v->playtimeMax=value;v->playtimeStart=0;
+            v->fadeIn=std::min(v->fadeIn,value);v->fadeOut=std::min(v->fadeOut,value);
+            v->blurStart=std::min(v->blurStart,value);v->blurEnd=std::min(v->blurEnd,value);
+        }
+    }else t.cycleSeconds=value;
+    t.live.seek(std::min(t.live.position,std::max(0.,value-.001)),value,SDL_GetTicks());
+}
+static bool shadowed_shader_legacy(const Layer* l);
+static void tl_live_tick(){
+    const uint32_t now=SDL_GetTicks();
+    // Select one visible representative for each logical source even if
+    // several output windows reference it. Prefer a running/timed clone.
+    std::map<uint64_t,Layer*> active;
+    uint64_t held=0;
+    for(Window* w:g_windows)for(Layer* l:w->layers){
+        if(!l->sourceGroup || !tl_live(*l) || shadowed_shader_legacy(l))continue;
+        if(g_timelineTool && (g_timelineTool->timelineDrag==10 || g_timelineTool->timelineDrag==11)
+            && g_timelineTool->timelineTarget==l)held=l->sourceGroup;
+        if(!l->visible)continue;
+        auto i=active.find(l->sourceGroup);
+        if(i==active.end() || (tl_live_media_paused(*i->second)&&!tl_live_media_paused(*l)) ||
+           (!i->second->triggerActive && l->triggerActive))active[l->sourceGroup]=l;
+    }
+    for(const auto& entry:active){
+        Layer& l=*entry.second;
+        auto& t=g_tlTracks[entry.first];
+        const double dur=tl_live_duration(l);
+        const bool once=l.triggerActive && timed_visual_source(l);
+        const bool suppress=g_tlDragging && g_tlSelectedGroup==entry.first;
+        t.live.advance(now,dur,true,tl_live_media_paused(l)||held==entry.first,once,suppress,
+            [&](double from,double to){
+                t.emit_range(from,to,0.,dur,now,[&](pm_tl::Marker& m){
+                    fprintf(stderr,"[Timeline-ID] ID %d @ %.3f s | LIVE LOKAL=%d ESP-NOW=%d D1=%d\n",m.id,m.sec,int(m.local),int(m.radio),int(g_bridgeReady.load()));
+                    g_fftEvents.push_back({m.id,m.local,m.radio,l.sourceGroup,m.target});
+                });
+            });
+    }
+    for(auto& entry:g_tlTracks)if(!active.count(entry.first))entry.second.live.stop();
+}
+static void pm_preview_resume(Layer& l,bool restoreBefore);
 static void layer_trigger_play(Layer& l,double fadeOverride=-1.0){
-    l.loopPauseWaiting=false;
+    if(l.media && l.media->mappingStill.load())pm_preview_resume(l,false);
+    l.loopPauseWaiting=false;l.triggerWait=0;
     if(fadeOverride>=0)l.fadeIn=fadeOverride;
     l.visible=true;
+    const bool wasPaused=l.paused;
     l.paused=false; // A previously finished trigger may have paused the pipeline.
+    l.manualPauseActive=false;l.pausedByAll=false;
     l.triggerActive=timed_visual_source(l);
     l.triggerStarted=SDL_GetTicks();
     l.fileTriggerActive=!l.triggerActive;
@@ -4236,7 +4708,13 @@ static void layer_trigger_play(Layer& l,double fadeOverride=-1.0){
     }
     l.currentPos=l.playtimeStart;
     l.rate=1.0;
+    tl_live_restart(l,l.triggerStarted);
     if(l.triggerActive){
+        if(wasPaused&&l.pipeline){
+            gst_element_set_state(l.pipeline,GST_STATE_PLAYING);
+            for(Window* w:g_windows)for(Layer* other:w->layers)
+                if(other->pipeline==l.pipeline)other->paused=false;
+        }
         if(l.playtimeMax<=0)l.playtimeMax=5.0; // Default: fuenf Sekunden sichtbar
         l.awaitFrame=((l.source.rfind("camera:",0)==0 || pm_window::is_source(l.source)) && l.tex==0);
     }else{
@@ -4247,7 +4725,7 @@ static void layer_trigger_play(Layer& l,double fadeOverride=-1.0){
 // A MIC switch has no playtime timeout. It simply keeps the media source
 // visible until a NEW threshold crossing; fade times come from the layer.
 static double layer_mic_switch_alpha(const Layer& l,uint32_t now){
-    return pm_mic_switch::alpha(now,l.micSwitchStart,l.micSwitchFadeFrom,
+    return pm_mic_switch::alpha(layer_playback_tick(l,now),l.micSwitchStart,l.micSwitchFadeFrom,
                                 l.micSwitchOn,l.fadeIn,l.fadeOut);
 }
 static void layer_restart_segment(Layer& l);
@@ -4259,6 +4737,7 @@ static void layer_mic_switch_event(Layer& l){
     l.micSwitchOn=!l.micSwitchOn;
     l.micSwitchFadeFrom=previous;
     l.micSwitchStart=now;
+    l.triggerWait=0;
     l.triggerActive=false; // no 5-second automatic expiration
     l.fileTriggerActive=l.micSwitchOn && !timed_visual_source(l);
     if(l.fileTriggerActive){
@@ -4269,9 +4748,10 @@ static void layer_mic_switch_event(Layer& l){
     l.loopPauseWaiting=false;
     l.visible=l.micSwitchOn || previous>0.001f;
     if(l.micSwitchOn){
+        tl_live_restart(l,now);
         l.awaitFrame=((l.source.rfind("camera:",0)==0 || pm_window::is_source(l.source)) && l.tex==0);
         if(l.pipeline && !timed_visual_source(l)){
-            l.paused=false;
+            l.paused=false;l.manualPauseActive=false;l.pausedByAll=false;
             gst_element_set_state(l.pipeline,GST_STATE_PLAYING);
             layer_restart_segment(l);
         }
@@ -4284,11 +4764,12 @@ static void layer_tick_mic_switch(Layer& l){
 }
 static void layer_tick_timed_trigger(Layer& l){
     if(!l.triggerActive)return;
-    if(pm_trigger::expired(SDL_GetTicks(),l.triggerStarted,l.playtimeMax)){
+    if(!l.visible || tl_live_position(l)>=tl_live_duration(l)){
         l.visible=false;l.triggerActive=false;
     }
 }
 static void layer_restart_segment(Layer& l) {
+    if(l.pausedByAll&&tl_playable(l))return;
     if (!l.pipeline || timed_visual_source(l))return; // Kamera/Foto nicht seekbar
     gint64 dur = 0;
     gst_element_query_duration(l.pipeline, GST_FORMAT_TIME, &dur);
@@ -4298,15 +4779,56 @@ static void layer_restart_segment(Layer& l) {
     if (segEnd > dur) segEnd = dur;
     if (segStart >= segEnd) segStart = 0;
     if (segEnd - segStart < GST_SECOND / 10) segEnd = segStart + GST_SECOND;
+    tl_reset_pipeline(l,true);
     gst_element_seek(l.pipeline, l.rate, GST_FORMAT_TIME,
         (GstSeekFlags)(GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE),
         GST_SEEK_TYPE_SET, segStart, GST_SEEK_TYPE_SET, segEnd);
 }
-// Pause between automatic loops, never between one-shot MIC/ESP triggers.
+// Pause between automatic loops and cooldown after one-shot triggers.
 // The deadline comparison tolerates SDL's 32-bit millisecond wraparound.
 static double layer_choose_loop_pause_seconds(const Layer& l){
     return pm_loop_pause::choose_seconds(l.loopPauseMode,l.loopPauseMin,l.loopPauseMax,
         double(std::rand())/double(RAND_MAX));
+}
+static void layer_set_wait_range(Layer& l,bool before,double lo,double hi){
+    const double limit=before?5.:120.;
+    lo=std::clamp(lo,0.,limit);hi=std::clamp(hi,lo,limit);
+    for(Window* w:g_windows)for(Layer* other:w->layers){
+        if(other!=&l && (!l.sourceGroup || other->sourceGroup!=l.sourceGroup))continue;
+        if(before){other->triggerDelayMin=lo;other->triggerDelayMax=hi;}
+        else{other->loopPauseMin=lo;other->loopPauseMax=hi;other->loopPauseMode=hi>0?2:0;}
+    }
+}
+static bool layer_trigger_busy(const Layer& l){return l.fileTriggerActive || l.triggerWait!=0;}
+static void layer_accept_file_trigger(Layer& l){
+    // One random delay per logical source; mapped copies share their clock.
+    const uint32_t now=SDL_GetTicks();
+    double wait=pm_loop_pause::choose_seconds(2,l.triggerDelayMin,l.triggerDelayMax,double(std::rand())/RAND_MAX);
+    uint32_t until=pm_loop_pause::deadline(now,wait);
+    for(Window* w:g_windows)for(Layer* other:w->layers)
+        if(other!=&l && other->pipeline==l.pipeline){
+            if(other->triggerWait==1){until=other->triggerWaitUntil;wait=1.;}
+            else if(other->fileTriggerActive)wait=0.;
+        }
+    if(wait<=0.){layer_trigger_play(l);layer_restart_segment(l);return;}
+    l.triggerWaitUntil=until;
+    l.triggerWait=1;l.visible=false;l.paused=false;l.fileTriggerActive=false;l.loopPauseWaiting=false;
+    l.manualPauseActive=false;l.pausedByAll=false;
+    if(l.pipeline)gst_element_set_state(l.pipeline,GST_STATE_PAUSED);
+}
+static void layer_tick_trigger_wait(Layer& l){
+    if(!l.triggerWait || !pm_loop_pause::due(SDL_GetTicks(),l.triggerWaitUntil))return;
+    const int phase=l.triggerWait;
+    Layer* seekOwner=nullptr;
+    for(Window* w:g_windows)for(Layer* other:w->layers){
+        if(other->pipeline!=l.pipeline || other->triggerWait!=phase || other->manualPauseActive || other->pausedByAll)continue;
+        other->triggerWait=0;
+        if(other->explicitlyHidden){other->paused=true;continue;}
+        if(phase==1){layer_trigger_play(*other);seekOwner=other;}
+        else if(g_editMode){other->visible=true;other->paused=false;seekOwner=other;}
+        else other->paused=true;
+    }
+    if(seekOwner){layer_restart_segment(*seekOwner);gst_element_set_state(l.pipeline,GST_STATE_PLAYING);}
 }
 static bool layer_begin_loop_pause(Layer& l){
     if(g_editMode || l.loopPauseMode==0 || l.micEnabled || l.espMask!=0 ||
@@ -4336,36 +4858,54 @@ static bool layer_begin_loop_pause(Layer& l){
     return true;
 }
 static void layer_handle_end_reached(Layer& l) {
-    if(l.loopPauseWaiting)return; // EOS/position already handled; do not re-arm pause
+    if(l.triggerWait || l.loopPauseWaiting)return; // EOS/position already handled; do not re-arm pause
+    if(l.pipeline)for(Window* w:g_windows)for(Layer* other:w->layers)
+        if(other->pipeline==l.pipeline && other->triggerWait)return;
+    if(!g_tlTracks.empty() && l.rate>0 && tl_playable(l)){
+        std::set<uint64_t> done;for(Window* w:g_windows)for(Layer* other:w->layers)
+            if(other->pipeline==l.pipeline && other->visible && !other->paused && done.insert(other->sourceGroup).second)
+                tl_emit(*other,other->playtimeMax>0?other->playtimeMax:other->currentDur,true);
+    }
     // Ein Decoder kann mehrere Ebenen/Beamer beliefern. Ein EOS darf nicht
     // nur die zufaellig zuerst abgefragte Ebene stoppen. Andersfalls loopt
     // das Video scheinbar endlos bzw. bleiben Kopien im RUN sichtbar.
     bool oneShot=false;
-    if(!g_editMode && l.pipeline){
+    if(l.pipeline){
         for(Window* w:g_windows)for(Layer* other:w->layers)
             if(other->pipeline==l.pipeline && other->fileTriggerActive &&
-               (other->micEnabled || other->espMask!=0))oneShot=true;
+               (other->micEnabled || other->espMask!=0) && (!g_editMode || other->loopPauseMax>0))oneShot=true;
+    }
+    // EDIT preview continues looping, but the completed trigger is rearmed.
+    if(g_editMode && !oneShot && l.pipeline){
+        for(Window* w:g_windows)for(Layer* other:w->layers)
+            if(other->pipeline==l.pipeline && tl_playable(*other))other->fileTriggerActive=false;
     }
     if(oneShot){
         Layer* seekOwner=&l;
         const uint32_t now=SDL_GetTicks();
+        double cooldown=0.;bool chosen=false;
         for(Window* w:g_windows)for(Layer* other:w->layers){
             if(other->pipeline!=l.pipeline || !other->fileTriggerActive)continue;
+            if(!chosen){cooldown=layer_choose_loop_pause_seconds(*other);chosen=true;}
             seekOwner=other;
             other->visible=false;
             other->triggerActive=false;
             other->fileTriggerActive=false;
+            other->triggerWait=cooldown>0.?2:0;
+            other->triggerWaitUntil=pm_loop_pause::deadline(now,cooldown);
             other->micSwitchOn=false;
             other->micSwitchFadeFrom=0.f;
             other->micSwitchStart=now;
             other->rate=1.0;
-            other->paused=true;
+            other->paused=cooldown<=0. && !g_editMode;
+            if(cooldown<=0. && g_editMode)other->visible=!other->explicitlyHidden;
         }
         if(l.pipeline){
             // Zuerst pausieren. Danach zum Start zuruecksetzen, aber NICHT
             // wieder PLAYING setzen: nur ein NEUER Trigger darf das tun.
             gst_element_set_state(l.pipeline,GST_STATE_PAUSED);
             layer_restart_segment(*seekOwner);
+            if(g_editMode && cooldown<=0.)gst_element_set_state(l.pipeline,GST_STATE_PLAYING);
         }
         return;
     }
@@ -4395,7 +4935,7 @@ static void layer_tick_loop_pause(Layer& l){
     for(Window* w:g_windows)for(Layer* other:w->layers)
         if(other->pipeline==l.pipeline && other->loopPauseWaiting){
             other->loopPauseWaiting=false;
-            other->visible=true;
+            other->visible=!other->explicitlyHidden;
         }
     if(l.pipeline){
         // Pausenende: zuvor gewaehlte Pingpong-Richtung NICHT zuruecksetzen.
@@ -4404,7 +4944,7 @@ static void layer_tick_loop_pause(Layer& l){
     }
 }
 static void layer_tick_file_trigger(Layer& l){
-    if(g_editMode || !l.fileTriggerActive || l.paused)return;
+    if(g_editMode || l.triggerWait || !l.fileTriggerActive || l.paused)return;
     if(l.fileTriggerDuration<=0.001){
         l.fileTriggerDuration=pm_playback_timing::segment_length(
             l.playtimeStart,l.playtimeMax,l.currentDur);
@@ -4458,7 +4998,7 @@ static void layer_poll_bus(Layer& l) {
     // above prevents duplicates. After the first frame we never restart it.
     if(l.media && l.media->serial.load(std::memory_order_acquire)==0 &&
        l.source.rfind("camera:",0)!=0 && !pm_window::is_source(l.source) &&
-       !l.paused){
+       !l.paused && !l.triggerWait){
         auto& m=*l.media;
         const uint32_t now=SDL_GetTicks();
         const uint32_t elapsed=now-m.videoStartTick;
@@ -4493,7 +5033,7 @@ static void layer_poll_bus(Layer& l) {
     }
     if(l.media){l.media->cachedPos=l.currentPos;l.media->cachedDur=l.currentDur;}
     // Playtime-Cutoff (vorwaerts)
-    if (!timed_visual_source(l) && l.playtimeMax > 0 && l.rate > 0 && !l.paused && !l.loopPauseWaiting &&
+    if (!timed_visual_source(l) && l.playtimeMax > 0 && l.rate > 0 && !l.paused && !l.triggerWait && !l.loopPauseWaiting &&
         l.currentPos >= l.playtimeMax) {
         layer_handle_end_reached(l);
     }
@@ -4501,7 +5041,8 @@ static void layer_poll_bus(Layer& l) {
 // Temporary mapping still: never persisted; all instances of a decoder share its clock.
 static void pm_preview_resume(Layer& l,bool restoreBefore){
     if(!l.media || !l.media->mappingStill.exchange(false))return;
-    const bool play=!restoreBefore || l.media->mappingStillResume;
+    if(!restoreBefore && tl_playable(l)){layer_set_video_pause(l,false);return;}
+    const bool play=!restoreBefore || (l.media->mappingStillResume&&!l.manualPauseActive&&!l.pausedByAll);
     for(Window* w:g_windows)for(Layer* v:w->layers)if(v->media==l.media)v->paused=!play;
     if(play)gst_element_set_state(l.pipeline,GST_STATE_PLAYING);
 }
@@ -4532,7 +5073,7 @@ static bool pm_preview_range(const Layer& l,double& start,double& end){
     return true;
 }
 static bool pm_preview_apply(Layer& l,double time){
-    if(!g_editMode || !l.pipeline || !l.media || !std::isfinite(time))return false;
+    if(!l.pipeline || !l.media || !std::isfinite(time))return false;
     auto& m=*l.media;
     if(!m.mappingStill.load())m.mappingStillResume=!l.paused;
     m.mappingStill.store(true,std::memory_order_release);
@@ -4545,7 +5086,7 @@ static bool pm_preview_apply(Layer& l,double time){
         gint64(time*GST_SECOND),GST_SEEK_TYPE_SET,gint64(stop*GST_SECOND));
     if(!ok){pm_preview_resume(l,true);return false;}
     for(Window* w:g_windows)for(Layer* v:w->layers)if(v->media==l.media){
-        v->paused=true;v->rate=1.0;v->loopPauseWaiting=false;v->currentPos=time;
+        v->paused=true;v->rate=1.0;v->loopPauseWaiting=false;v->triggerWait=0;v->currentPos=time;
     }
     m.cachedPos=time;
     fprintf(stderr,"[STANDBILD] %s bei %.3f s\n",l.source.c_str(),time);
@@ -4558,13 +5099,13 @@ static void pm_preview_cancel(){
     unlink(g_preview.result.c_str());g_preview.pid=-1;g_preview.status="ABGEBROCHEN";
 }
 // Scrubbing is a temporary mapping preview, not a change to trim or session.
-static bool pm_timeline_can_seek(const Layer& l){
-    if(!g_editMode || !pm_preview_video(l))return false;
+static bool pm_timeline_can_seek(const Layer& l,bool remote=false){
+    if((!g_editMode && !remote) || !pm_preview_video(l))return false;
     const double d=l.currentDur>.1?l.currentDur:l.media->cachedDur;
     return std::isfinite(d) && d>.1;
 }
-static bool pm_timeline_seek(Layer& l,double seconds){
-    if(!pm_timeline_can_seek(l) || !std::isfinite(seconds))return false;
+static bool pm_timeline_seek(Layer& l,double seconds,bool remote=false){
+    if(!pm_timeline_can_seek(l,remote) || !std::isfinite(seconds))return false;
     const double d=l.currentDur>.1?l.currentDur:l.media->cachedDur;
     const double a=std::clamp(l.playtimeStart,0.0,std::max(0.0,d-.1));
     const double b=std::clamp(l.playtimeMax>0?l.playtimeMax:d,a+.1,d);
@@ -4572,10 +5113,11 @@ static bool pm_timeline_seek(Layer& l,double seconds){
     seconds=std::clamp(seconds,a,b-std::min(.04,(b-a)*.5));
     if(g_preview.pid>0 && g_preview.media.lock()==l.media)pm_preview_cancel();
     if(g_preview.group==l.sourceGroup)g_preview.status.clear();
+    tl_reset_pipeline(l,false);
     return pm_preview_apply(l,seconds);
 }
-static void pm_preview_toggle(Layer& l){
-    if(!g_editMode || !pm_preview_video(l))return;
+static void pm_preview_toggle(Layer& l,bool remote=false){
+    if((!g_editMode && !remote) || !pm_preview_video(l))return;
     if(l.media->mappingStill.load()){pm_preview_resume(l,false);g_preview.status.clear();return;}
     if(g_preview.pid>0){if(g_preview.media.lock()==l.media)pm_preview_cancel();return;}
     double start=0,end=0;
@@ -4620,7 +5162,7 @@ static void pm_preview_toggle(Layer& l){
 static void pm_preview_tick(){
     if(g_preview.pid<=0)return;
     auto m=g_preview.media.lock();
-    if(!g_editMode || !m || SDL_GetTicks()-g_preview.tick>42000u){pm_preview_cancel();return;}
+    if(!m || SDL_GetTicks()-g_preview.tick>42000u){pm_preview_cancel();return;}
     int status=0;const pid_t done=waitpid(g_preview.pid,&status,WNOHANG);
     if(done==0 || (done<0 && errno==EINTR))return;
     double time=-1;std::ifstream in(g_preview.result);in>>time;in.close();
@@ -4649,7 +5191,10 @@ static void layer_toggle_pause(Layer& l) {
     if (!l.pipeline) return;
     if(l.media && l.media->mappingStill.load()){pm_preview_resume(l,false);return;}
     if(g_preview.pid>0 && g_preview.media.lock()==l.media)pm_preview_cancel();
+    if(tl_playable(l)){layer_set_video_pause(l,!l.paused);return;}
     l.paused = !l.paused;
+    if(tl_live(l))for(Window* w:g_windows)for(Layer* other:w->layers)
+        if(other->pipeline==l.pipeline)other->paused=l.paused;
     gst_element_set_state(l.pipeline, l.paused ? GST_STATE_PAUSED : GST_STATE_PLAYING);
 }
 
@@ -4775,31 +5320,54 @@ static void pm_video_pbo_release(SDL_GLContext ctx){
         g_videoPbo=pm_video::VideoPbo{};g_videoPboContext=nullptr;g_videoPboSupported=false;
     }
 }
+static bool pm_depth_supported(const Layer& l){return !l.isShader && !l.isTest;}
 static void layer_upload_frame(Layer& l, int winW, int winH) {
+    const bool wantsDepth=l.depthFx.enabled && pm_depth_supported(l) && pm_depth_host::available() && !(l.depthFx.mode==1 && pm_depth_host::setup().running());
+    if(!wantsDepth)l.depthRunner.reset();
     std::shared_ptr<const pm_video::Frame> shared;
     if(l.media){
         // The video bytes are immutable and shared between ALL projector
         // clones. The decoder can immediately publish the next frame.
         shared=l.media->decoded.snapshot();
-        if(!shared || shared->serial==l.mediaSeen)return;
-    }else if(!l.frame.hasNew.load())return;
+        if(!shared || (!wantsDepth && !l.depthWasActive && shared->serial==l.mediaSeen))return;
+    }else if(!wantsDepth && !l.depthWasActive && !l.frame.hasNew.load())return;
     // Local test/still images keep their existing FrameBuffer lock.
     std::unique_lock<std::mutex> lk(l.frame.mtx,std::defer_lock);
     if(!shared)lk.lock();
-    const int fw=shared?shared->width:l.frame.width;
-    const int fh=shared?shared->height:l.frame.height;
-    const bool frameYuv=shared?shared->isYUV:l.frame.isYUV;
-    const std::vector<uint8_t>& pixels=shared?shared->pixels:l.frame.pixels;
+    int fw=shared?shared->width:l.frame.width;
+    int fh=shared?shared->height:l.frame.height;
+    bool frameYuv=shared?shared->isYUV:l.frame.isYUV;
+    const auto& raw=shared?shared->pixels:l.frame.pixels;
+    const uint8_t* pixels=raw.data();
+    size_t pixelSize=raw.size();
     if (fw <= 0 || fh <= 0) return;
     // Validate before changing the active texture or publishing new metadata.
     const size_t expected=frameYuv?size_t(fw)*fh+2u*size_t((fw+1)/2)*size_t((fh+1)/2):size_t(fw)*fh*4u;
-    if(pixels.size()<expected){
-        fprintf(stderr,"[Video] Bildpuffer zu klein: %zu statt %zu\n",pixels.size(),expected);
+    if(pixelSize<expected){
+        fprintf(stderr,"[Video] Bildpuffer zu klein: %zu statt %zu\n",pixelSize,expected);
         if(shared)l.mediaSeen=shared->serial;else l.frame.hasNew.store(false);
         return;
     }
+    const int originalW=fw,originalH=fh;
+    bool processed=false;
+    if(wantsDepth){
+        if(!l.depthRunner || l.depthRunner->source!=l.source){
+            l.depthRunner=pm_depth_host::acquire(l.sourceGroup,l.source);
+            l.depthOutputSeen=~uint64_t(0);
+        }
+        PMDepthOutput out{};
+        if(l.depthRunner && l.depthRunner->process(pixels,fw,fh,frameYuv,
+            shared?shared->serial:1,shared?uint64_t(reinterpret_cast<uintptr_t>(l.media.get())):0,l.depthFx,out,l.depthQuality,l.depthSmoothing) &&
+            out.rgba && out.width>0 && out.height>0 && out.width<=1080 && out.height<=1080){
+            if(l.depthWasActive && l.depthOutputSeen==out.revision)return;
+            fw=out.width;fh=out.height;frameYuv=false;pixels=out.rgba;
+            pixelSize=size_t(fw)*fh*4;l.depthOutputSeen=out.revision;processed=true;
+        }
+    }
+    if(!processed && !l.depthWasActive &&
+       (shared?shared->serial==l.mediaSeen:!l.frame.hasNew.load()))return;
     // Only ordinary I420 file videos in the single-output experiment.
-    if(shared && frameYuv && !l.isStillImage && !l.isTest &&
+    if(shared && frameYuv && !l.depthWasActive && !wantsDepth && !l.isStillImage && !l.isTest &&
        l.source.rfind("camera:",0)!=0 && !pm_window::is_source(l.source) &&
        l.source.rfind("http",0)!=0 && !pm_video_prepare_texture(l))return;
     if(shared){
@@ -4817,7 +5385,7 @@ static void layer_upload_frame(Layer& l, int winW, int winH) {
     }
 
     if (!l.aspectSet && !l.userMoved) {
-        layer_fit_aspect(l, winW, winH, fw, fh);
+        layer_fit_aspect(l, winW, winH, originalW, originalH);
         l.aspectSet = true;
         fprintf(stderr,"[Medien] Format erkannt %dx%d (%.3f), Quellenrechteck proportional eingepasst: %s\n",
                 fw,fh,double(fw)/std::max(1,fh),l.source.c_str());
@@ -4835,8 +5403,8 @@ static void layer_upload_frame(Layer& l, int winW, int winH) {
         const size_t offY=0,offU=static_cast<size_t>(fw)*fh;
         const size_t offV=offU+static_cast<size_t>(uvW)*uvH;
         const size_t required=offV+static_cast<size_t>(uvW)*uvH;
-        if(pixels.size()<required){
-            fprintf(stderr,"[Video] I420 Bildpuffer zu klein: %zu statt %zu\n",pixels.size(),required);
+        if(pixelSize<required){
+            fprintf(stderr,"[Video] I420 Bildpuffer zu klein: %zu statt %zu\n",pixelSize,required);
             if(shared)l.mediaSeen=shared->serial;else l.frame.hasNew.store(false);
             return;
         }
@@ -4845,7 +5413,7 @@ static void layer_upload_frame(Layer& l, int winW, int winH) {
             pm_video_pbo_block_reason()==nullptr;
         bool pboActive=false;
         if(pboEligible){
-            pboActive=g_videoPbo.begin(pixels.data(),required);
+            pboActive=g_videoPbo.begin(pixels,required);
             if(!pboActive){++g_pmVideoCounters.pboFallbacks;if(g_videoPbo.failed)fprintf(stderr,"[Video-PBO] Transferfehler, Standardpfad\n");}
         }
         auto uploadPlanes=[&](){
@@ -4855,11 +5423,11 @@ static void layer_upload_frame(Layer& l, int winW, int winH) {
             glPixelStorei(GL_UNPACK_ROW_LENGTH,fw);
             if(reallocate){
                 glTexImage2D(GL_TEXTURE_2D,0,GL_LUMINANCE,fw,fh,0,
-                             GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels.data(),offY));
+                             GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels,offY));
                 setup_tex_params(); ++g_pmVideoCounters.textureAllocs;
             }else{
                 glTexSubImage2D(GL_TEXTURE_2D,0,0,0,fw,fh,
-                                GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels.data(),offY));
+                                GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels,offY));
                 ++g_pmVideoCounters.textureUpdates;
             }
             const bool allocateU=reallocate || (l.texU==0);
@@ -4868,11 +5436,11 @@ static void layer_upload_frame(Layer& l, int winW, int winH) {
             glPixelStorei(GL_UNPACK_ROW_LENGTH,uvW);
             if(allocateU){
                 glTexImage2D(GL_TEXTURE_2D,0,GL_LUMINANCE,uvW,uvH,0,
-                             GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels.data(),offU));
+                             GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels,offU));
                 setup_tex_params(); ++g_pmVideoCounters.textureAllocs;
             }else{
                 glTexSubImage2D(GL_TEXTURE_2D,0,0,0,uvW,uvH,
-                                GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels.data(),offU));
+                                GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels,offU));
                 ++g_pmVideoCounters.textureUpdates;
             }
             const bool allocateV=reallocate || (l.texV==0);
@@ -4880,11 +5448,11 @@ static void layer_upload_frame(Layer& l, int winW, int winH) {
             glBindTexture(GL_TEXTURE_2D,l.texV);
             if(allocateV){
                 glTexImage2D(GL_TEXTURE_2D,0,GL_LUMINANCE,uvW,uvH,0,
-                             GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels.data(),offV));
+                             GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels,offV));
                 setup_tex_params(); ++g_pmVideoCounters.textureAllocs;
             }else{
                 glTexSubImage2D(GL_TEXTURE_2D,0,0,0,uvW,uvH,
-                                GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels.data(),offV));
+                                GL_LUMINANCE,GL_UNSIGNED_BYTE,g_videoPbo.address(pixels,offV));
                 ++g_pmVideoCounters.textureUpdates;
             }
             glPixelStorei(GL_UNPACK_ROW_LENGTH,0);
@@ -4903,7 +5471,7 @@ static void layer_upload_frame(Layer& l, int winW, int winH) {
         g_pmVideoCounters.gpuBytes+=required;
     }else{
         const size_t required=static_cast<size_t>(fw)*fh*4;
-        if(pixels.size()<required){
+        if(pixelSize<required){
             fprintf(stderr,"[Video] RGBA Bildpuffer zu klein\n");
             if(shared)l.mediaSeen=shared->serial;else l.frame.hasNew.store(false);
             return;
@@ -4912,16 +5480,16 @@ static void layer_upload_frame(Layer& l, int winW, int winH) {
         glBindTexture(GL_TEXTURE_2D,l.tex);
         if(reallocate){
             glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,fw,fh,0,
-                         GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+                         GL_RGBA,GL_UNSIGNED_BYTE,pixels);
             setup_tex_params(); ++g_pmVideoCounters.textureAllocs;
         }else{
             glTexSubImage2D(GL_TEXTURE_2D,0,0,0,fw,fh,
-                            GL_RGBA,GL_UNSIGNED_BYTE,pixels.data());
+                            GL_RGBA,GL_UNSIGNED_BYTE,pixels);
             ++g_pmVideoCounters.textureUpdates;
         }
         g_pmVideoCounters.gpuBytes+=required;
     }
-    l.texW=fw;l.texH=fh;l.texWasYUV=frameYuv;
+    l.texW=fw;l.texH=fh;l.texWasYUV=frameYuv;l.depthWasActive=processed;
     if(shared)l.mediaSeen=shared->serial;
     else l.frame.hasNew.store(false);
     ++l.frameSerial; l.fxUploadStamp=++g_fxUploadStamp;
@@ -4947,7 +5515,8 @@ static void layer_upload_frame(Layer& l, int winW, int winH) {
 
 // ----- Window-Forwarddecl (nachher voll) ------------------------------------
 static int  bring_to_front(Window& w, int idx);
-static Window* create_window(int displayIdx, bool startWindowed);
+static Window* create_window(int displayIdx, bool startWindowed, bool hidden=false);
+static void pm_reconcile_outputs(bool loading=false);
 
 static bool physarum_change_resolution(ShaderModule&,int,int);
 // ----- State: Auto-Save/Restore ----------------------------------------------
@@ -4958,6 +5527,9 @@ static std::string default_state_path() {
 }
 
 static bool save_state(const std::string& path, bool quiet = false) {
+    if(g_sessionEnabled && !pm_project::ready(g_sessionManager.project_root)){
+        if(!quiet)fprintf(stderr,"[SESSION] Projektordner nicht erreichbar; keine Daten geschrieben.\n");return false;
+    }
     if (g_missingPrivatePluginDuringLoad) {
         if(!quiet) fprintf(stderr,"[State] Sichern gesperrt: privates Modul fehlt. Installiere das signierte Plugin und starte MOPPER neu.\n");
         return false;
@@ -4978,7 +5550,12 @@ static bool save_state(const std::string& path, bool quiet = false) {
       << " " << g_look.relief << " " << g_look.glow << "\n";
     f << "Q " << g_paintOpacity << " " << g_paintFeather << "\n";
     f << "FFT " << g_fftEnabled << "\n";
-    for(const auto& m:g_fftMarkers)f << "FFT_MARK " << m.id << " " << m.hz << " " << m.width << " " << m.threshold << " " << m.cooldown << " " << m.active << "\n";
+    for(const auto& m:g_fftMarkers)f << "FFT_MARK " << m.id << " " << m.hz << " " << m.width << " " << m.threshold << " " << m.cooldown << " " << m.active << " " << m.local << " " << m.radio << " " << m.target << "\n";
+    for(const auto& entry:g_tlTracks){
+        bool exists=false;for(Window* w:g_windows)for(Layer* l:w->layers)if(l->sourceGroup==entry.first)exists=true;
+        if(exists && entry.second.cycleSeconds!=10.)f << "TL_CYCLE " << entry.first << " " << entry.second.cycleSeconds << "\n";
+        if(exists)for(const auto& m:entry.second.markers)f << "TL_MARK " << entry.first << " " << m.id << " " << m.sec << " " << m.local << " " << m.radio << " " << m.target << "\n";
+    }
     f << "U " << g_micThreshold << " " << g_micCooldownMs << "\n";
     f << "J " << (g_camera.enabled?1:0) << " " << g_camera.mode << " "
       << g_camera.options.threshold << " " << g_camera.options.softness << " "
@@ -5015,7 +5592,7 @@ static bool save_state(const std::string& path, bool quiet = false) {
             f << " " << l->playtimeStart;
             f << " " << l->espMask;
             for (float uv : l->sourceUV) f << " " << uv;
-            f << " " << l->sourceRotationDeg;
+            f << " " << l->sourceRotationDeg << " " << l->contrast << " " << l->highlights;
             f << "\n";
             f << "I " << int(l->influence.mode) << " " << l->influence.color
               << " " << l->influence.threshold << " " << l->influence.strength
@@ -5030,10 +5607,14 @@ static bool save_state(const std::string& path, bool quiet = false) {
               << (l->micThreshold>=0.f?l->micThreshold:g_micThreshold)
               << " " << (l->micSwitchMode?1:0) << "\n";
             f << "F " << l->blurStrength << " " << l->blurStart << " " << l->blurEnd << "\n";
-            f << "N " << l->loopPauseMode << " " << l->loopPauseMin << " " << l->loopPauseMax << "\n";
+            f << "N " << l->loopPauseMode << " " << l->loopPauseMin << " " << l->loopPauseMax << " " << l->triggerDelayMin << " " << l->triggerDelayMax << "\n";
             f << "K " << l->lumaMode << " " << l->lumaThreshold << " " << l->lumaSoftness
               << " " << l->lumaBlack << " " << l->lumaWhite << "\n";
             f << "B " << (l->blobFxEnabled?1:0) << "\n";
+            const auto& df=l->depthFx;
+            f << "DEP " << df.enabled << " " << df.mode << " " << df.view << " " << df.invert
+              << " " << df.low << " " << df.high << " " << df.depth << " " << df.yaw
+              << " " << df.pitch << " " << df.radius << " " << l->depthQuality << " " << l->depthSmoothing << "\n";
             if(l->blobFxEnabled || l->source.rfind("camera:blob:",0)==0)
                 f << "Z " << l->blobThreshold << " " << l->blobBlur << " " << l->blobLength
                   << " " << l->blobWidth << " " << l->blobColor << " " << l->blobMode
@@ -5146,14 +5727,16 @@ static bool load_state(const std::string& path, bool startWindowed) {
     bool isV11 = (line.find("v11") != std::string::npos || line.find("v12") != std::string::npos || isV13);
     bool isV12 = (line.find("v12") != std::string::npos || isV13);
     if (isV5 || isV6 || isV7) isV4 = true;
-    g_fftEnabled=false;g_fftMarkers.clear();g_fftSelected=-1;g_fftDrag=0;g_fftDropdown=false;g_fft.reset();
+    g_tlTracks.clear();g_tlSelected=-1;g_tlSelectedGroup=0;g_tlTargetDropdown=g_tlDragging=g_tlDropdown=g_tlDrop=false;g_fftEnabled=false;g_fftMarkers.clear();g_fftSelected=-1;g_fftDrag=0;g_fftTargetDropdown=g_manualTargetDropdown=g_fftDropdown=false;g_fft.reset();
     Window* curWin = nullptr;
     struct EditorState { Window* window; int layerIndex; bool active; bool wasFullscreen; };
     std::vector<EditorState> editorStates;
     while (std::getline(f, line)) {
         if (line.empty()) continue;
         if(line.rfind("FFT ",0)==0){int on=0;if(sscanf(line.c_str(),"FFT %d",&on)==1)g_fftEnabled=on!=0;}
-        else if(line.rfind("FFT_MARK ",0)==0){pm_fft::Marker m;int active=1;if(sscanf(line.c_str(),"FFT_MARK %d %f %f %f %d %d",&m.id,&m.hz,&m.width,&m.threshold,&m.cooldown,&active)==6 && std::isfinite(m.hz)&&std::isfinite(m.width)&&std::isfinite(m.threshold)&&g_fftMarkers.size()<128){m.id=std::clamp(m.id,1,30);m.hz=std::clamp(m.hz,20.f,20000.f);m.width=std::clamp(m.width,12.f,40000.f);m.threshold=std::clamp(m.threshold,.05f,1.f);m.cooldown=std::clamp(m.cooldown,100,5000);m.active=active!=0;g_fftMarkers.push_back(m);}}
+        else if(line.rfind("FFT_MARK ",0)==0){pm_fft::Marker m;int active=1,local=1,radio=0,target=-1;if(sscanf(line.c_str(),"FFT_MARK %d %f %f %f %d %d %d %d %d",&m.id,&m.hz,&m.width,&m.threshold,&m.cooldown,&active,&local,&radio,&target)>=6 && std::isfinite(m.hz)&&std::isfinite(m.width)&&std::isfinite(m.threshold)&&g_fftMarkers.size()<128){m.id=std::clamp(m.id,1,30);m.hz=std::clamp(m.hz,20.f,20000.f);m.width=std::clamp(m.width,12.f,40000.f);m.threshold=std::clamp(m.threshold,.05f,1.f);m.cooldown=std::clamp(m.cooldown,100,5000);m.active=active!=0;m.local=local!=0;m.radio=radio!=0;m.target=pm_meshlink::valid_target(target)?target:-1;g_fftMarkers.push_back(m);}}
+        else if(line.rfind("TL_CYCLE ",0)==0){unsigned long long group=0;double sec=0;if(sscanf(line.c_str(),"TL_CYCLE %llu %lf",&group,&sec)==2&&group&&std::isfinite(sec)&&sec>0&&(g_tlTracks.size()<4096||g_tlTracks.count(group)))g_tlTracks[group].cycleSeconds=pm_tl::cycle_seconds(sec);}
+        else if(line.rfind("TL_MARK ",0)==0){unsigned long long group=0;pm_tl::Marker m;int local=1,radio=0,target=-1;if(sscanf(line.c_str(),"TL_MARK %llu %d %lf %d %d %d",&group,&m.id,&m.sec,&local,&radio,&target)>=5&&group&&m.id>=1&&m.id<=30&&std::isfinite(m.sec)&&m.sec>=0&&g_tlTracks.size()<4096){auto& t=g_tlTracks[group];m.local=local!=0;m.radio=radio!=0;m.target=pm_meshlink::valid_target(target)?target:-1;if(t.markers.size()<128)t.markers.push_back(m);}}
         else if (line[0] == 'C' && line.size()>2) {
             int cw=0,ch=0; if(sscanf(line.c_str(),"C %d %d",&cw,&ch)==2 && cw>=64 && ch>=64 && cw<=32768 && ch<=32768){g_canvasW=cw;g_canvasH=ch;}
         } else if (line[0] == 'X' && isV13) {
@@ -5198,7 +5781,8 @@ static bool load_state(const std::string& path, bool startWindowed) {
                 editor = 1;
                 g_legacyEditorDisplay = disp;
             }
-            curWin = create_window(disp, editor ? startWindowed : !fs);
+            curWin = create_window(disp, editor ? startWindowed : !fs, !editor);
+            if(curWin && !editor)curWin->displayIdx=disp; // retain absent monitor assignment
             if (curWin) { curWin->projectionLocked=(locked!=0);
                 curWin->outputEnabled=!isV19 || enabled!=0;
             }
@@ -5274,7 +5858,7 @@ static bool load_state(const std::string& path, bool startWindowed) {
                 layer->explicitlyHidden=hidden==1;
                 layer->visibilityFlagSaved=true;
             }
-        } else if (line[0]=='D' && curWin && !curWin->layers.empty()) {
+        } else if (line.rfind("D ",0)==0 && curWin && !curWin->layers.empty()) {
             // Stack order and edit lock are per layer, including unmapped media.
             // Older projects have no D record and use their file order.
             unsigned long long z=0;int lock=0;
@@ -5304,6 +5888,16 @@ static bool load_state(const std::string& path, bool startWindowed) {
                 layer.influence.strength=std::clamp(strength,0.f,1.f);
                 layer.influence.softness=std::clamp(softness,0.f,.5f);
                 layer.influence.persistence=std::clamp(persistence,0.f,1.f);
+            }
+        } else if(line.rfind("DEP ",0)==0 && curWin && !curWin->layers.empty()){
+            PMDepthSettings d=depth::defaults();std::istringstream row(line.substr(4));
+            if(row>>d.enabled>>d.mode>>d.view>>d.invert>>d.low>>d.high>>d.depth>>d.yaw>>d.pitch>>d.radius){
+                Layer& layer=*curWin->layers.back();layer.depthFx=depth::clean(d);
+                int quality=0;float smoothing=.35f;
+                if(row>>quality>>smoothing){
+                    layer.depthQuality=std::clamp(quality,0,3);
+                    layer.depthSmoothing=depth::bounded(smoothing,0,1,.35f);
+                }
             }
         } else if(line.rfind("BP ",0)==0 && curWin && !curWin->layers.empty()){
             Layer& l=*curWin->layers.back();std::istringstream row(line.substr(3));std::string id,extra;double v;
@@ -5344,13 +5938,18 @@ static bool load_state(const std::string& path, bool startWindowed) {
                 g_micCooldownMs=std::clamp(cool,100,5000);
             }
         } else if(line[0]=='N' && curWin && !curWin->layers.empty()){
-            int mode=0;double lo=0,hi=0;
-            if(sscanf(line.c_str(),"N %d %lf %lf",&mode,&lo,&hi)==3 &&
+            int mode=0;double lo=0,hi=0,delayLo=0,delayHi=0;
+            const int count=sscanf(line.c_str(),"N %d %lf %lf %lf %lf",&mode,&lo,&hi,&delayLo,&delayHi);
+            if(count>=3 &&
                mode>=0 && mode<=2 && std::isfinite(lo) && std::isfinite(hi)){
                 Layer* l=curWin->layers.back();
-                l->loopPauseMode=mode;
-                l->loopPauseMin=std::clamp(lo,0.0,120.0);
-                l->loopPauseMax=std::clamp(std::max(hi,l->loopPauseMin),0.0,120.0);
+                l->loopPauseMin=mode?std::clamp(lo,0.0,120.0):0.;
+                l->loopPauseMax=mode==2?std::clamp(std::max(hi,l->loopPauseMin),0.0,120.0):l->loopPauseMin;
+                l->loopPauseMode=l->loopPauseMax>0?2:0;
+                if(count==5 && std::isfinite(delayLo)&&std::isfinite(delayHi)){
+                    l->triggerDelayMin=std::clamp(delayLo,0.,5.);
+                    l->triggerDelayMax=std::clamp(delayHi,l->triggerDelayMin,5.);
+                }
             }
         } else if (line[0]=='F' && curWin && !curWin->layers.empty()) {
             double blur=0.0,start=0.0,end=0.0;
@@ -5422,13 +6021,14 @@ static bool load_state(const std::string& path, bool startWindowed) {
             double ptStart=0;
             float crop[4] = {0.f,0.f,1.f,1.f};
             float rotation = 0.f;
+            double contrast=0.0, highlights=0.0;
             int n = sscanf(rest.c_str(),
                 " %f %f %f %f %f %f %f %f %d %d %d %d %d %d %lf %lf %lf %lf %lf %lf"
-                " %lf %lf %lf %lf %lf %f %f %f %f %f",
+                " %lf %lf %lf %lf %lf %f %f %f %f %f %lf %lf",
                 &xs[0],&xs[1],&xs[2],&xs[3],&xs[4],&xs[5],&xs[6],&xs[7],
                 &blend, &mode, &vis, &fx, &fy, &pp, &pt, &fi, &fo, &br, &inv, &sat,
                 &m1, &m2, &m3, &m4, &m5,
-                &crop[0], &crop[1], &crop[2], &crop[3], &rotation);
+                &crop[0], &crop[1], &crop[2], &crop[3], &rotation, &contrast, &highlights);
             if (n >= 14) {
                 for (int i = 0; i < 4; i++) {
                     l->corners[i].x = xs[i*2];
@@ -5466,6 +6066,8 @@ static bool load_state(const std::string& path, bool startWindowed) {
                 }
                 if (isV12 && n >= 30 && std::isfinite(rotation) && std::fabs(rotation) <= 36000.f)
                     l->sourceRotationDeg = std::remainder(rotation,360.f);
+                if(n>=31 && std::isfinite(contrast))l->contrast=std::clamp(contrast,-1.0,1.0);
+                if(n>=32 && std::isfinite(highlights))l->highlights=std::clamp(highlights,0.0,3.0);
                 l->userMoved = true; l->aspectSet = true;
                 // ESP-armed layers intentionally start hidden. Log the reason;
                 // otherwise their black frame looks like a lost media decoder.
@@ -5630,7 +6232,7 @@ static bool load_state(const std::string& path, bool startWindowed) {
         }
     }
     // Hidden output windows must survive restart; hide only AFTER their layers load.
-    for(Window* out:g_windows)if(!out->isEditor && !out->outputEnabled)SDL_HideWindow(out->sdl);
+    // All non-editor windows start hidden. Reconciliation after the editor exists shows only valid, unique outputs.
     fprintf(stderr, "state geladen aus %s (%s)\n", path.c_str(),
             isV18 ? "v18" : isV17 ? "v17" : isV16 ? "v16" : isV13 ? "v13" : isV12 ? "v12" : isV11 ? "v11" : isV10 ? "v10" : isV8 ? "v8/v9" : isV7 ? "v7" : isV6 ? "v6" : isV5 ? "v5" : isV4 ? "v4" : isV3 ? "v3" : "v1/v2");
     return true;
@@ -5990,30 +6592,35 @@ static float pm_pie_render_scale(const Window& w){
     if(!w.sdl)return 1.f;
     const float desired=pm_window_ui_scale(w);
     // Keep the complete ring on even relatively small projector displays.
-    const float limit=(std::min(w.width,w.height)*.5f-5.f)/
-        std::max(1.f,w.pie.rOut+34.f);
-    return std::clamp(desired,.75f,std::max(.75f,limit));
+    const float limit=std::min((float(w.width)-10.f)/(2.f*(w.pie.rOut+34.f)),
+        (float(w.height)-10.f)/(2.f*w.pie.rOut+134.f));
+    return std::max(.1f,std::min(desired,limit));
 }
 static float pm_pie_mouse_coord(float pos,float center,const Window& w){
     return pm_ui_scale::unscale_about(pos,center,pm_pie_render_scale(w));
 }
 
 // ----- Pie-Menu --------------------------------------------------------------
-static void pie_open_items(Window& w, float x, float y, PieItem* items, int n) {
+static void pie_open_items(Window& w, float x, float y, const PieItem* items, int n, PieRoot root=PR_OTHER) {
     w.pie.active = true;
     w.pie.rIn=52.f*g_pieScale;
     w.pie.rOut=148.f*g_pieScale;
     // Keep the entire radial menu visible, even near a projector edge.
     // On very small windows center instead of producing an inverted clamp.
-    const float menuScale=std::min(pm_window_ui_scale(w),
-        std::max(.75f,(std::min(w.width,w.height)*.5f-5.f)/(w.pie.rOut+34.f)));
-    const float margin=(w.pie.rOut+18.f)*menuScale;
+    const float menuScale=pm_pie_render_scale(w);
+    const float margin=(w.pie.rOut+34.f)*menuScale;
+    const float bottom=(w.pie.rOut+100.f)*menuScale;
     w.pie.cx = (float(w.width)<=2.f*margin) ? float(w.width)*.5f :
                std::clamp(x,margin,float(w.width)-margin);
-    w.pie.cy = (float(w.height)<=2.f*margin) ? float(w.height)*.5f :
-               std::clamp(y,margin,float(w.height)-margin);
+    w.pie.cy = (float(w.height)<=margin+bottom) ? float(w.height)*.5f :
+               std::clamp(y,margin,float(w.height)-bottom);
     w.pie.stack.clear();
-    PieLevel lv; lv.kind = PK_ITEMS; lv.items = items; lv.n = n;
+    w.pie.root=root;
+    // Index zero is always centred at twelve o'clock by pie_item_angles().
+    // Own the root so opening QUELLE/FX cannot invalidate its item pointer.
+    w.rootPieItems.clear();
+    w.rootPieItems.insert(w.rootPieItems.end(),items,items+n);
+    PieLevel lv; lv.kind = PK_ITEMS; lv.items = w.rootPieItems.data(); lv.n = int(w.rootPieItems.size());
     w.pie.stack.push_back(lv);
     w.pie.hover = -1; w.pie.activeSlider = -1;
 }
@@ -6059,39 +6666,44 @@ static const char* pie_media_label(const Layer* selected){
 }
 static void pie_open_layer_items(Window& w,float x,float y,
                                  const PieItem* base,int count,Layer* selected) {
-    w.sourcePieItems.assign(base,base+count);
+    const PieRoot root=base==INFLUENCE_ITEMS?PR_ASSIGN_MEDIA:base==SHADER_ASSIGN_ITEMS?PR_ASSIGN_SHADER:PR_LAYER;
     w.pieModule.reset();
+    w.pie.contextLabel=pie_media_label(selected);
+    if(g_pieSimple){
+        pie_open_items(w,x,y,SIMPLE_LAYER_MAIN_ITEMS,pie_count(SIMPLE_LAYER_MAIN_ITEMS),root);
+        return;
+    }
+    std::vector<PieItem> items(base,base+count);
     if(base==LAYER_MAIN_ITEMS){
-        // Do NOT fall back to a different shader behind the selected layer.
         // Context-sensitive MODUL always refers to this exact source.
         auto mod=(selected && selected->isShader) ? selected->shaderModule :
                  std::shared_ptr<ShaderModule>{};
         w.pieModule=mod;
-        if(!mod){
-            w.sourcePieItems.erase(std::remove_if(w.sourcePieItems.begin(),w.sourcePieItems.end(),
-                [](const PieItem& it){return it.action==PA_OPEN_MODULE_TOOLS;}),w.sourcePieItems.end());
-        }
-        // Blobtracker: direct per-layer access from the top-level right-click pie.
+        if(!mod)items.erase(std::remove_if(items.begin(),items.end(),
+            [](const PieItem& it){return it.action==PA_OPEN_MODULE_TOOLS;}),items.end());
         if(selected && (selected->blobFxEnabled || selected->source.rfind("camera:blob:",0)==0))
-            w.sourcePieItems.push_back({"BLOB",PA_OPEN_BLOB_SETTINGS});
+            items.push_back({"BLOB",PA_OPEN_BLOB_SETTINGS});
     }
     // Even special assignment/context menus must leave SYSTEM accessible.
-    if(std::none_of(w.sourcePieItems.begin(),w.sourcePieItems.end(),
+    if(std::none_of(items.begin(),items.end(),
            [](const PieItem& item){return item.action==PA_OPEN_SYSTEM;}))
-        w.sourcePieItems.push_back({"SYSTEM",PA_OPEN_SYSTEM});
-    w.pie.contextLabel=pie_media_label(selected);
-    pie_open_items(w,x,y,w.sourcePieItems.data(),int(w.sourcePieItems.size()));
+        items.push_back({"SYSTEM",PA_OPEN_SYSTEM});
+    pie_open_items(w,x,y,items.data(),int(items.size()),root);
+}
+static void pie_open_background(Window& w,float x,float y,bool assignment=false){
+    w.pieModule.reset();w.pie.contextLabel="SYSTEM";
+    if(g_pieSimple)pie_open_items(w,x,y,SIMPLE_BACKGROUND_ITEMS,pie_count(SIMPLE_BACKGROUND_ITEMS),assignment?PR_ASSIGN_EMPTY:PR_BACKGROUND);
+    else if(assignment)pie_open_items(w,x,y,ASSIGN_EMPTY_ITEMS,pie_count(ASSIGN_EMPTY_ITEMS),PR_ASSIGN_EMPTY);
+    else pie_open_items(w,x,y,BACKGROUND_MAIN_ITEMS,pie_count(BACKGROUND_MAIN_ITEMS),PR_BACKGROUND);
+}
+static void pie_open_system_root(Window& w,float x,float y){
+    w.pieModule.reset();w.pie.contextLabel="SYSTEM";
+    if(g_pieSimple)pie_open_items(w,x,y,SIMPLE_SYSTEM_ITEMS,pie_count(SIMPLE_SYSTEM_ITEMS),PR_SYSTEM);
+    else pie_open_items(w,x,y,SYSTEM_ITEMS,pie_count(SYSTEM_ITEMS),PR_SYSTEM);
 }
 static void pie_open_context(Window& w,float x,float y,Layer* selected){
-    if(selected){
-        pie_open_layer_items(w,x,y,LAYER_MAIN_ITEMS,
-            int(sizeof(LAYER_MAIN_ITEMS)/sizeof(LAYER_MAIN_ITEMS[0])),selected);
-    }else{
-        w.pieModule.reset();
-        w.pie.contextLabel="SYSTEM";
-        pie_open_items(w,x,y,BACKGROUND_MAIN_ITEMS,
-            int(sizeof(BACKGROUND_MAIN_ITEMS)/sizeof(BACKGROUND_MAIN_ITEMS[0])));
-    }
+    if(selected)pie_open_layer_items(w,x,y,LAYER_MAIN_ITEMS,pie_count(LAYER_MAIN_ITEMS),selected);
+    else pie_open_background(w,x,y);
 }
 static void pie_push_items(Window& w, PieItem* items, int n) {
     PieLevel lv; lv.kind = PK_ITEMS; lv.items = items; lv.n = n;
@@ -6318,7 +6930,11 @@ static std::vector<SliderArc> make_brightness_sliders() {
     s.startAngle = 2*PI/3; s.sweepAngle = 5*PI/3;
     s.color[0]=1.0f; s.color[1]=0.95f; s.color[2]=0.3f; s.unit = "";
     s.userMin = -1; s.userMax = 1; s.bipolar = true;
-    return { s };
+    s.startAngle=PI/6.f; s.sweepAngle=PI/2.f;
+    SliderArc c=s;c.label="KONTRAST";c.field=SF_CONTRAST;
+    c.startAngle=5*PI/6.f;c.color[0]=.4f;c.color[1]=.9f;c.color[2]=1.f;
+    SliderArc h=s;h.label="LICHTER";h.field=SF_HIGHLIGHTS;h.startAngle=3*PI/2.f;h.userMin=0;h.userMax=3;h.bipolar=false;
+    return { s,c,h };
 }
 static std::vector<SliderArc> make_saturation_sliders() {
     const float PI = 3.14159265f;
@@ -6555,15 +7171,16 @@ static bool pie_item_is_active(const Window& w, PieAction action) {
         l=w.layers[w.activeLayer];
     if(auto* c=pm_blob_action(action))return l && pm_blob_active(*l) && c->toggle() && pm_blob_value(*l,*c)>=.5;
     constexpr double eps=1.e-5;
-    const bool haveFx=l && (std::abs(l->brightness)>eps || std::abs(l->saturation)>eps ||
+    const bool haveFx=l && (std::abs(l->brightness)>eps || l->highlights>eps || std::abs(l->contrast)>eps || std::abs(l->saturation)>eps ||
           l->invert>.5 || l->blurStrength>eps || l->lumaMode!=0 || l->blend!=BM_NORMAL);
     switch(action) {
+    case PA_PIE_MODE_TOGGLE:return true; // top switch uses the selected accent in both modes
     // Parent menus summarize what is really enabled on this layer.
     case PA_OPEN_FX:           return haveFx;
     case PA_OPEN_BLEND:        return l && l->blend!=BM_NORMAL;
     case PA_OPEN_LUMA:         return l && l->lumaMode!=0;
     case PA_OPEN_BLUR:         return l && l->blurStrength>eps;
-    case PA_OPEN_BRIGHTNESS:   return l && std::abs(l->brightness)>eps;
+    case PA_OPEN_BRIGHTNESS:   return l && (std::abs(l->brightness)>eps || l->highlights>eps || std::abs(l->contrast)>eps);
     case PA_OPEN_SATURATION:   return l && std::abs(l->saturation)>eps;
     case PA_TOGGLE_INVERT:     return l && l->invert>.5;
     case PA_OPEN_PARAM:        return w.paramPanel;
@@ -6648,6 +7265,10 @@ static const char* pie_shortcut(PieAction a){
       default:return nullptr;
     }
 }
+static bool pie_is_system_level(const Window& w,const PieLevel& lv){
+    return lv.items==SYSTEM_ITEMS || lv.items==SIMPLE_SYSTEM_ITEMS ||
+           (w.pie.stack.size()==1 && w.pie.root==PR_SYSTEM);
+}
 static void draw_pie_items(const Window& w) {
     const PieLevel& lv=w.pie.stack.back();
     if(lv.n<=0 || !lv.items)return;
@@ -6692,11 +7313,25 @@ static void draw_pie_items(const Window& w) {
         if(lv.items[i].action==PA_OPEN_MODULE_TOOLS && chosenModule &&
            chosenModule->toolTabTitle=="PHYSARUM")label="PHYSARUM";
         const float avail=sweep*labelRadius*.86f;
+        // The switch is a real top pizza slice, not an external widget.
+        if(lv.items[i].action==PA_PIE_MODE_TOGGLE){
+            const char* current=g_pieSimple?"ADVANCED":"SIMPLE";
+            const char* target=g_pieSimple?"MODUS SIMPLE":"MODUS ADVANCED";
+            const float width=std::max(20.f,std::min(avail,(w.pie.rOut-w.pie.rIn)-12.f));
+            auto fit=[&](const char* text,float size){return std::min(size,width/std::max(1.f,pie_font_width(1.f,text)));};
+            const float title=fit(current,1.14f),sub=fit(target,.78f);
+            const bool hovered=i==w.pie.hover;
+            glColor4f(hovered?.03f:.94f,hovered?.12f:1.f,hovered?.13f:1.f,1.f);
+            draw_pie_font(tx-pie_font_width(title,current)*.5f,ty-11.f,title,current);
+            glColor4f(hovered?.04f:.54f,hovered?.27f:.89f,hovered?.29f:.85f,1.f);
+            draw_pie_font(tx-pie_font_width(sub,target)*.5f,ty+6.f,sub,target);
+            continue;
+        }
         // SYSTEM: zwei kurze Zeilen. Besonders links/rechts darf der Text
         // NICHT ueber den inneren oder aeusseren Kreis hinausragen.
         // Die Begrenzung ergibt sich aus dem schmaleren der beiden radialen
         // Abstaende zum Ringrand, nicht aus der Bogenlaenge des Segmentes.
-        if(lv.items==SYSTEM_ITEMS){
+        if(pie_is_system_level(w,lv)){
             const char* subtitle=pie_shortcut(lv.items[i].action);
             if(!subtitle)subtitle="";
             std::string dynamicSubtitle;
@@ -6760,14 +7395,17 @@ static void draw_pie_items(const Window& w) {
         }
     }
     draw_pie_center(w);
+    const bool hasNote=lv.items==DELETE_CONFIRM_ITEMS || lv.items==SHUTDOWN_CONFIRM_ITEMS ||
+        (pie_is_system_level(w,lv) && g_shutdownTimer.active());
+    const float hintY=w.pie.cy+w.pie.rOut+(hasNote?39.f:12.f);
     if(w.pie.hover>=0 && w.pie.hover<lv.n)
-        pie_draw_hint(w,pie_tooltip(lv.items[w.pie.hover].action),w.pie.cy+w.pie.rOut+12.f);
+        pie_draw_hint(w,pie_tooltip(lv.items[w.pie.hover].action),hintY);
     else if(w.pie.hover==-2)
         pie_draw_hint(w,w.pie.stack.size()>1?"ZURÜCK":
                       (g_editMode?"MENÜ SCHLIESSEN  ·  PROJEKTION STARTEN (RUN)":"MENÜ SCHLIESSEN  ·  BEARBEITEN (EDIT)"),
-                      w.pie.cy+w.pie.rOut+12.f);
+                      hintY);
     // Show a countdown only in the interactive pie UI, not on projection output.
-    if(lv.items==SYSTEM_ITEMS || lv.items==SHUTDOWN_CONFIRM_ITEMS){
+    if(pie_is_system_level(w,lv) || lv.items==SHUTDOWN_CONFIRM_ITEMS){
         std::string note;
         if(lv.items==SHUTDOWN_CONFIRM_ITEMS){
             note=(g_pendingShutdownMinutes==0)?"ABSCHALT-TIMER DEAKTIVIEREN?":
@@ -6993,7 +7631,9 @@ static const char* pie_tooltip(PieAction a){
     if(!g_editMode && (a==PA_MEDIA_AUTO || a==PA_MEDIA_480 || a==PA_MEDIA_720 || a==PA_MEDIA_ORIGINAL || a==PA_MEDIA_ADVICE || a==PA_MEDIA_SELECTED))
         return "KONVERTIERUNG NUR IM EDIT-MODUS";
     switch(a){
+    case PA_PIE_MODE_TOGGLE:return g_pieSimple?"ALLE MENÜS UND STATUSDETAILS EINBLENDEN":"NUR DIE WICHTIGSTEN MENÜS UND FPS ANZEIGEN. PROJEKT BLEIBT UNVERÄNDERT.";
     case PA_OPEN_FX:return "FARBEN / FILTER / EFFEKTE";
+    case PA_OPEN_DEPTH:return "DEPTH FX - EINSTELLUNGEN";
     case PA_OPEN_PLAY:return "SPIELZEIT / FADE / PAUSE";
     case PA_OPEN_TIMELINE:return "WERKZEUGFENSTER: QUELLEN / ZEITLEISTE / FX / TRIGGER / SYSTEM";
     case PA_OPEN_FADE:return "EIN- UND AUSBLENDZEIT";
@@ -7006,15 +7646,15 @@ static const char* pie_tooltip(PieAction a){
     case PA_LAYER_PICK_NEXT:return "WEITERE QUELLEN ANZEIGEN";
     case PA_LAYER_PICK_PREV:return "VORHERIGE QUELLEN ANZEIGEN";
     case PA_OPEN_OUTPUTS:return "PROJEKTOR-ZUWEISUNG";
-    case PA_OPEN_SYSTEM:return "AUTOSTART / UPDATE / KONVERTIERUNG";
+    case PA_OPEN_SYSTEM:return "MODUS WECHSELN, PROJEKTE UND SYSTEMEINSTELLUNGEN VERWALTEN";
     case PA_OPEN_PIE_SIZE:return "RADIALMENÜ-GRÖSSE EINSTELLEN";
     case PA_NEW_SOURCE:return "NEUE MEDIENQUELLE HINZUFÜGEN";
     case PA_OPEN_DISPLAYS:return "AUSGÄNGE UND BILDSCHIRME";
-    case PA_OPEN_MEDIA:return "VIDEOQUALITÄT VORBEREITEN";
+    case PA_OPEN_MEDIA:return "VIDEOAUFLÖSUNG FÜR FLÜSSIGE WIEDERGABE ANPASSEN";
     case PA_OPEN_DELETE_CONFIRM:return "GEWÄHLTEN LAYER LÖSCHEN";
     case PA_HELP:return "TASTENBELEGUNG ANZEIGEN";
     case PA_OPEN_MODULE_TOOLS:return "MODUL-FUNKTIONEN";
-    case PA_OPEN_BRIGHTNESS:return "HELLIGKEIT EINSTELLEN";
+    case PA_OPEN_BRIGHTNESS:return "HELLIGKEIT / KONTRAST";
     case PA_OPEN_SATURATION:return "FARBSÄTTIGUNG EINSTELLEN";
     case PA_OPEN_BLUR:return "WEICHZEICHNUNG UND ZEITVERLAUF";
     case PA_OPEN_LUMA:return "HELLIGKEITSBEREICHE AUSBLENDEN";
@@ -7052,21 +7692,122 @@ static const char* pie_tooltip(PieAction a){
     case PA_PIE_SIZE_SMALL:return "KLEINES RADIALMENÜ (80 PROZENT)";
     case PA_PIE_SIZE_NORMAL:return "NORMALES RADIALMENÜ (100 PROZENT)";
     case PA_PIE_SIZE_LARGE:return "GROSSES RADIALMENÜ (130 PROZENT)";
-    default:return nullptr;
+    case PA_REMOTE_TOGGLE:return "QR-CODE MIT HANDY ODER TABLET SCANNEN UND WEBSEITE ÖFFNEN, UM MOPPER IM SELBEN NETZ ZU STEUERN.";
+    case PA_NEW_IMAGE:return "EINE BILDDATEI ALS NEUE QUELLE LADEN";
+    case PA_NEW_VIDEO:return "EINE VIDEODATEI ALS NEUE QUELLE LADEN";
+    case PA_NEW_WINDOW:return "EIN PROGRAMMFENSTER ALS MEDIENQUELLE FREIGEBEN";
+    case PA_OPEN_CAMERA:return "KAMERAQUELLE AUSWÄHLEN";
+    case PA_NEW_CAMERA:return "LOKALE KAMERA ALS LIVE-QUELLE ÖFFNEN";
+    case PA_NEW_CAMERA_TEST:return "KAMERA-TESTQUELLE LADEN";
+    case PA_NEW_IP_CAMERA:return "NETZWERKKAMERA ALS LIVE-QUELLE HINZUFÜGEN";
+    case PA_NEW_TESTBILD:return "TESTBILD ZUM AUSRICHTEN DER PROJEKTION WÄHLEN";
+    case PA_OPEN_CODE:return "SHADER- UND CODE-QUELLEN ÖFFNEN";
+    case PA_IMPORT_SHADERTOY:return "SHADERTOY-SHADER IMPORTIEREN";
+    case PA_OPEN_DEMO_SOURCES:return "MITGELIEFERTE BEISPIELQUELLEN ÖFFNEN";
+    case PA_DEMO_IMAGE:return "BEISPIELBILD LADEN";
+    case PA_DEMO_VIDEO:return "BEISPIELVIDEO LADEN";
+    case PA_DEMO_SHADER:return "BEISPIELSHADER LADEN";
+    case PA_TEST_CHECKER:return "SCHACHBRETT ZUM AUSRICHTEN ANZEIGEN";
+    case PA_TEST_COORDS:return "KOORDINATEN ZUR KONTROLLE ANZEIGEN";
+    case PA_TEST_GRID:return "GITTER ZUM AUSRICHTEN ANZEIGEN";
+    case PA_TEST_RGB:return "ROT, GRÜN UND BLAU ZUR FARBKONTROLLE";
+    case PA_TEST_WHITE:return "WEISSE FLÄCHE ZUR LICHTKONTROLLE";
+    case PA_SESSION_SAVE_AS:return "PROJEKT UNTER EINEM NEUEN NAMEN SPEICHERN";
+    case PA_PROJECT_FOLDER:return "ORDNER FÜR PROJEKTDATEIEN UND MEDIEN FESTLEGEN";
+    case PA_DELETE:return "AUSGEWÄHLTE EBENE AUS DEM PROJEKT ENTFERNEN";
+    case PA_DELETE_CANCEL:return "LÖSCHEN ABBRECHEN UND EBENE BEHALTEN";
+    case PA_SHUTDOWN_CONFIRM_NO:return "ABSCHALT-TIMER NICHT ÄNDERN";
+    case PA_SHUTDOWN_CONFIRM_YES:return "GEWÄHLTEN ABSCHALT-TIMER BESTÄTIGEN";
+    case PA_OPEN_PARAM:return "PARAMETER DER QUELLE EINSTELLEN";
+    case PA_LAYER_BELOW:return "DARUNTERLIEGENDE EBENE AUSWÄHLEN";
+    case PA_BLEND_NORMAL:return "EBENEN NORMAL ÜBERLAGERN";
+    case PA_BLEND_ADD:return "LICHTWERTE DER EBENEN ADDIEREN";
+    case PA_BLEND_MULTIPLY:return "FARBWERTE MULTIPLIZIEREN UND ABDUNKELN";
+    case PA_BLEND_SCREEN:return "EBENEN AUFHELLEND MISCHEN";
+    case PA_LUMA_BLACK:return "DUNKLE BEREICHE TRANSPARENT MACHEN";
+    case PA_LUMA_WHITE:return "HELLE BEREICHE TRANSPARENT MACHEN";
+    case PA_LUMA_LEVELS:return "SCHWELLEN UND ÜBERGÄNGE DER LUMA-MASKE EINSTELLEN";
+    case PA_LUMA_OFF:return "HELLIGKEITSMASKE AUSSCHALTEN";
+    case PA_MIC_MODE_PULSE:return "TONIMPULSE ALS TRIGGER VERWENDEN";
+    case PA_MIC_MODE_SWITCH:return "MIKROFON ALS SCHALTER VERWENDEN";
+    case PA_PLUGIN_INSTALL:return "PLUGIN AUS EINER LOKALEN ZIP-DATEI INSTALLIEREN";
+    case PA_PLUGIN_ONLINE:return "VERFÜGBARE ONLINE-PLUGINS ANZEIGEN";
+    case PA_PLUGIN_SOURCE:return "PLUGIN-QUELLE AUSWÄHLEN";
+    case PA_PLUGIN_SOURCE_OPEN:return "GEWÄHLTE PLUGIN-QUELLE ÖFFNEN";
+    case PA_BLOB_FREEZE:return "AKTUELLE BLOB-DARSTELLUNG EINFRIEREN";
+    case PA_BLOB_FX_TOGGLE:return "BLOB-EFFEKT EIN- ODER AUSSCHALTEN";
+    case PA_BLOB_GROUP_DETECTION:return "ERKENNUNG DER BILDBEREICHE EINSTELLEN";
+    case PA_BLOB_GROUP_LINE:return "LINIENDARSTELLUNG DER BLOBS EINSTELLEN";
+    case PA_BLOB_GROUP_ONION:return "ZEITLICHE ÜBERLAGERUNG EINSTELLEN";
+    case PA_BLOB_MODE:return "DARSTELLUNGSMODUS DES BLOBTRACKERS WECHSELN";
+    case PA_BLOB_QUALITY_SLIDER:return "QUALITÄT UND RECHENAUFWAND DER BLOB-ERKENNUNG ANPASSEN";
+    case PA_BLOB_WORM_BRANCH:return "VERZWEIGUNGEN DER WORM-LINIEN EINSTELLEN";
+    case PA_BLOB_WORM_CONNECT:return "VERBINDUNGEN DER WORM-LINIEN EINSTELLEN";
+    case PA_BLOB_WORM_COUNT:return "ANZAHL DER WORM-LINIEN EINSTELLEN";
+    case PA_BLOB_WORM_GROW:return "WACHSTUM DER WORM-LINIEN EINSTELLEN";
+    case PA_BLOB_WORM_LENGTH:return "LÄNGE DER WORM-LINIEN EINSTELLEN";
+    case PA_BLOB_WORM_MENU:return "ANIMIERTE WORM-LINIEN EINSTELLEN";
+    case PA_BLOB_WORM_MORE:return "WEITERE WORM-PARAMETER EINSTELLEN";
+    case PA_BLOB_WORM_RANDOM:return "ZUFALLSVARIATION DER WORM-LINIEN EINSTELLEN";
+    case PA_BLOB_WORM_SPEED:return "TEMPO DER WORM-LINIEN EINSTELLEN";
+    case PA_BLOB_WORM_TAPER:return "VERJÜNGUNG DER WORM-LINIEN EINSTELLEN";
+    case PA_BLOB_WORM_TOGGLE:return "WORM-EFFEKT EIN- ODER AUSSCHALTEN";
+    case PA_NEW_BLOB:return "BLOBTRACKER ALS QUELLE HINZUFÜGEN";
+    case PA_OPEN_BLOB_SETTINGS:return "BLOBTRACKER-PARAMETER EINSTELLEN";
+    case PA_MODULE_TRIGGER:return "TRIGGER DES MODULS BEARBEITEN";
+    case PA_START_POINT_EDIT:return "STARTPUNKTE DES MODULS BEARBEITEN";
+    case PA_MODULE_MASK:return "MASKE DES MODULS EINSTELLEN";
+    case PA_MODULE_INFLUENCE:return "EINFLUSS DER QUELLE AUF DAS MODUL EINSTELLEN";
+    case PA_MODULE_RESET:return "MODUL ZURÜCKSETZEN";
+    case PA_INF_OFF:return "EINFLUSS DER QUELLE AUSSCHALTEN";
+    case PA_INF_EDGES:return "KANTEN ALS EINFLUSS VERWENDEN";
+    case PA_INF_LIGHT:return "HELLE BEREICHE ALS EINFLUSS VERWENDEN";
+    case PA_INF_DARK:return "DUNKLE BEREICHE ALS EINFLUSS VERWENDEN";
+    case PA_INF_RGB:return "RGB-FARBWERTE ALS EINFLUSS VERWENDEN";
+    case PA_INF_MOTION:return "BEWEGUNG ALS EINFLUSS VERWENDEN";
+    case PA_INF_COLOR:return "FARBE ALS EINFLUSS VERWENDEN";
+    case PA_INF_EFFECTS:return "EFFEKTE DES EINFLUSSES EINSTELLEN";
+    case PA_INF_PARAMETERS:return "EINFLUSS-PARAMETER EINSTELLEN";
+    case PA_INF_VISIBILITY:return "SICHTBARKEIT DER EINFLUSSQUELLE UMSCHALTEN";
+    case PA_INF_RED:return "ROTEN FARBKANAL ALS EINFLUSS VERWENDEN";
+    case PA_INF_GREEN:return "GRÜNEN FARBKANAL ALS EINFLUSS VERWENDEN";
+    case PA_INF_BLUE:return "BLAUEN FARBKANAL ALS EINFLUSS VERWENDEN";
+    case PA_OUT_0:case PA_OUT_1:case PA_OUT_2:case PA_OUT_3:case PA_OUT_4:case PA_OUT_5:case PA_OUT_6:case PA_OUT_7:return "QUELLE DEM GEWÄHLTEN PROJEKTOR ZUWEISEN";
+    default:return "FUNKTION AUSWÄHLEN ODER EINSTELLEN";
     }
 }
 static void pie_draw_hint(const Window& w,const char* message,float y){
     if(!message || !*message)return;
-    const float sc=1.03f, tw=pie_font_width(sc,message);
-    const float x=std::clamp(w.pie.cx-tw*.5f,4.f,
-        std::max(4.f,float(w.width)-tw-4.f));
-    const float safeY=(y>float(w.height)-20.f)?
-        w.pie.cy-w.pie.rOut-24.f:y;
-    const float ty=std::clamp(safeY,3.f,std::max(3.f,float(w.height)-16.f));
-    // Plakette: Hinweis bleibt auch ueber hellem Projektionsbild lesbar.
-    ui::rrect(x-10.f,ty-5.f,tw+20.f,10.f*sc+11.f,(10.f*sc+11.f)*.5f,ui::with_alpha(ui::BG,.86f));
+    // Rendering is scaled about the pie centre. Convert the viewport back
+    // to logical coordinates so the hint stays inside even on small displays.
+    const float scale=pm_pie_render_scale(w);
+    const float left=w.pie.cx-w.pie.cx/scale,right=w.pie.cx+(w.width-w.pie.cx)/scale;
+    const float top=w.pie.cy-w.pie.cy/scale,bottom=w.pie.cy+(w.height-w.pie.cy)/scale;
+    const float maxW=std::max(1.f,std::min(420.f,right-left-28.f));
+    float sc=1.03f,tw=0.f;
+    std::vector<std::string> lines;
+    for(;;){
+        lines.clear();tw=0.f;
+        std::istringstream words(message);std::string word,line;
+        while(words>>word){
+            const std::string candidate=line.empty()?word:line+" "+word;
+            if(!line.empty() && pie_font_width(sc,candidate.c_str())>maxW){lines.push_back(line);line=word;}
+            else line=candidate;
+        }
+        if(!line.empty())lines.push_back(line);
+        if(lines.empty())return;
+        for(const auto& l:lines)tw=std::max(tw,pie_font_width(sc,l.c_str()));
+        if((lines.size()<=3 && tw<=maxW) || sc<=.45f)break;
+        sc*=.85f;
+    }
+    const float step=14.f*sc,h=float(lines.size())*step+10.f;
+    const float width=tw+20.f;
+    const float x=std::clamp(w.pie.cx-width*.5f,left+3.f,std::max(left+3.f,right-width-3.f));
+    const float ty=std::clamp(y-5.f,top+3.f,std::max(top+3.f,bottom-h-3.f));
+    ui::rrect(x,ty,width,h,8.f,ui::with_alpha(ui::BG,.9f));
     ui::color(ui::with_alpha(ui::TEXT,.97f));
-    draw_pie_font(x,ty,sc,message);
+    for(size_t i=0;i<lines.size();++i)
+        draw_pie_font(x+(width-pie_font_width(sc,lines[i].c_str()))*.5f,ty+5.f+step*i,sc,lines[i].c_str());
 }
 
 
@@ -7095,12 +7836,13 @@ static void pie_time_draw_wedge(float cx,float cy,float inner,float outer,
 static float pie_time_play_position(const Layer& l,double segment){
     double current=l.currentPos;
     const double segEnd=l.playtimeStart+segment;
-    if(l.loopPauseWaiting)current=(l.rate<0?l.playtimeStart:segEnd);
-    else if(!l.paused && l.fileTriggerActive && !g_editMode){
-        const double elapsed=pm_playback_timing::elapsed(SDL_GetTicks(),l.fileTriggerStarted);
+    if(tl_live(l))current=l.playtimeStart+tl_live_position(l);
+    else if(l.loopPauseWaiting)current=(l.rate<0?l.playtimeStart:segEnd);
+    else if(l.fileTriggerActive && !g_editMode){
+        const double elapsed=pm_playback_timing::elapsed(layer_playback_tick(l,SDL_GetTicks()),l.fileTriggerStarted);
         current=l.rate<0?segEnd-elapsed:l.playtimeStart+elapsed;
     }else if(!l.paused && l.triggerActive && timed_visual_source(l)){
-        const double elapsed=pm_playback_timing::elapsed(SDL_GetTicks(),l.triggerStarted);
+        const double elapsed=tl_live_position(l);
         current=l.rate<0?segEnd-elapsed:l.playtimeStart+elapsed;
     }
     return pm_time_ring::play_position(current,l.playtimeStart,segment);
@@ -7623,6 +8365,28 @@ static void draw_marker_pie(const Window& w){
 // Wird gesetzt, sobald in diesem Bild ein eigener Zeiger (Fadenkreuz, Pfeil)
 // gezeichnet wurde; die Hauptschleife blendet dann den Systemzeiger aus.
 static bool g_ownCursorDrawn = false;
+static uint32_t g_remoteLightTick=0;
+static float g_remoteLightX=.5f,g_remoteLightY=.5f,g_remoteLightRadius=38.f;
+// One point in the physical desktop, independent of the selected source.
+static bool remote_light_output_rect(const Window& w,SDL_Rect& r){
+    return !w.isOverviewTool && !w.isTimelineTool && w.outputEnabled &&
+        w.displayIdx>=0 && SDL_GetDisplayBounds(w.displayIdx,&r)==0 && r.w>0 && r.h>0;
+}
+static bool remote_light_bounds(SDL_Rect& bounds){
+    bool found=false;for(const Window* w:g_windows){SDL_Rect r;
+        if(!w || !remote_light_output_rect(*w,r))continue;
+        if(!found){bounds=r;found=true;}else{SDL_Rect u;SDL_UnionRect(&bounds,&r,&u);bounds=u;}
+    }return found;
+}
+static void remote_light_center(){
+    SDL_Rect b;if(!remote_light_bounds(b))return;
+    g_remoteLightX=.5f;g_remoteLightY=.5f;
+    SDL_Point center{b.x+b.w/2,b.y+b.h/2};SDL_Rect first{};bool found=false,inside=false;
+    for(const Window* w:g_windows){SDL_Rect r;if(!w||!remote_light_output_rect(*w,r))continue;
+        if(!found){first=r;found=true;}if(SDL_PointInRect(&center,&r)){inside=true;break;}}
+    if(found&&!inside){g_remoteLightX=(first.x+first.w*.5f-b.x)/b.w;g_remoteLightY=(first.y+first.h*.5f-b.y)/b.h;}
+    g_remoteLightTick=SDL_GetTicks();
+}
 // GL_QUADS statt glLineWidth (>1 px wird auf manchen Treibern ignoriert).
 // Default 1,8 px entspricht dem bisherigen langen Fadenkreuz.
 static void cursor_hline(float a,float b,float y,float thickness){
@@ -7640,6 +8404,7 @@ static void cursor_vline(float x,float a,float b,float thickness){
     glEnd();
 }
 static void draw_crosshair(const Window& w) {
+    if(g_remoteEditCursorSuppressed)return;
     g_ownCursorDrawn = true;
     const float x=float(w.mouseX), y=float(w.mouseY);
     glDisable(GL_TEXTURE_2D);gl_UseProgram(0);
@@ -7654,15 +8419,19 @@ static void draw_crosshair(const Window& w) {
 }
 // Kein Videoshader und keine Textur: nur 2D-Radialverlauf direkt beim
 // Rendern der Projektion. Nach Mausstillstand vollstaendig unsichtbar.
-static void draw_run_flashlight(const Window& w){
-    if(!w.hasMouse || !w.lastMouseMotionTick)return;
-    const float alpha=pm_cursor::motion_alpha(SDL_GetTicks()-w.lastMouseMotionTick);
+static void draw_run_flashlight(const Window& w,bool remote=false){
+    SDL_Rect lightBounds{},lightRect{};
+    if(remote){if(!g_remoteLightTick || !remote_light_output_rect(w,lightRect) || !remote_light_bounds(lightBounds))return;}
+    else if(!w.hasMouse || !w.lastMouseMotionTick)return;
+    const float alpha=pm_cursor::motion_alpha(SDL_GetTicks()-(remote?g_remoteLightTick:w.lastMouseMotionTick));
     if(alpha<=0.f)return;
-    g_ownCursorDrawn=true;
+    const float x=remote?(lightBounds.x+g_remoteLightX*lightBounds.w-lightRect.x)*w.width/lightRect.w:float(w.mouseX),
+                y=remote?(lightBounds.y+g_remoteLightY*lightBounds.h-lightRect.y)*w.height/lightRect.h:float(w.mouseY);
+    const float radius=pm_cursor::radius(remote?g_remoteLightRadius:g_cursorSettings.runRadius);
+    if(remote && (x+radius<0 || y+radius<0 || x-radius>w.width || y-radius>w.height))return;
+    if(!remote)g_ownCursorDrawn=true;
     gl_UseProgram(0);glDisable(GL_TEXTURE_2D);
     glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-    const float x=float(w.mouseX),y=float(w.mouseY);
-    const float radius=pm_cursor::radius(g_cursorSettings.runRadius);
     const float start=pm_cursor::feather_start(radius);
     // Bei grossem Durchmesser breiter, weicher Lichtsaum.
     auto intensity=[&](float r){
@@ -7690,6 +8459,7 @@ static void draw_run_flashlight(const Window& w){
 // Der SDL-Systemcursor bleibt wie im EDIT-Modus verborgen; die Timeline
 // muss ihren eigenen Marker bekommen, damit der Zeiger nicht verschwindet.
 static void draw_timeline_cursor(const Window& w) {
+    if(g_remoteEditCursorSuppressed)return;
     // Pfeilzeiger mit dunkler Kontur: auf hellen Griffen wie auf dunklen
     // Flaechen sichtbar. Spitze liegt exakt auf der Mausposition.
     g_ownCursorDrawn = true;
@@ -7718,6 +8488,7 @@ static void draw_timeline_cursor(const Window& w) {
 
 // Kleines, dezentes Fadenkreuz fuer G-Modus (kein Vollbild-Linien)
 static void draw_crosshair_small(const Window& w) {
+    if(g_remoteEditCursorSuppressed)return;
     g_ownCursorDrawn = true;
     float x = (float)w.mouseX, y = (float)w.mouseY;
     // Nur kleines Kreuz, keine bildschirmfuellenden Linien
@@ -8098,6 +8869,7 @@ static std::string mapper_demo_path(const char* relative){
 static bool canvas_media_capture(Window& owner,Layer& media);
 static void canvas_media_refresh_all_local();
 static void canvas_media_propagate_group(const Layer& chosen);
+static void select_source_globally(Layer* chosen);
 static constexpr size_t kMaxLayersPerOutput = 16;
 static bool add_layer(Window& w, const std::string& path, float cx, float cy) {
     if (w.layers.size() >= kMaxLayersPerOutput) { fprintf(stderr, "max. %zu Layer\n", kMaxLayersPerOutput); return false; }
@@ -8135,6 +8907,7 @@ static bool add_layer(Window& w, const std::string& path, float cx, float cy) {
             canvas_media_refresh_all_local();
         }
     }
+    select_source_globally(l);
     return true;
 }
 static void delete_layer(Window& w, int idx);
@@ -8157,11 +8930,15 @@ static bool toggle_test_layer(Window& w) {
     if (!layer_init(*l, "__TESTBILD__")) { delete l; return false; }
     w.layers.push_back(l);
     w.activeLayer = (int)w.layers.size() - 1;
+    select_source_globally(l);
     fprintf(stderr, "Testbild hinzugefuegt\n");
     return true;
 }
 static void delete_layer(Window& w, int idx) {
     if (idx < 0 || idx >= (int)w.layers.size()) return;
+    for(Window* out:g_windows)if(out && out->externalMedia==w.layers[idx]){
+        out->externalMedia=nullptr;out->externalDrag=0;
+    }
     if (w.isEditor && w.layers[idx] == w.editorOutputLayer) {
         // Special editor mapping reference must not dangle after deleting Pilz.
         w.editorOutputLayer=nullptr;
@@ -8193,6 +8970,7 @@ static void delete_shader_source_everywhere(Layer& selected) {
 // Selection must not silently change the rendering/stack order.
 static int bring_to_front(Window& w, int idx) {
     if(idx>=0 && idx<int(w.layers.size())){
+        select_source_globally(w.layers[idx]);
         w.activeLayer=idx;
         w.externalMedia=nullptr;
     }
@@ -8216,7 +8994,7 @@ static bool map_source_to_output(const Layer& origin,Window& out,bool fullScreen
     copy->zOrder=origin.zOrder;
     copy->canvasLocked=origin.canvasLocked;
     copy->projectToAll=origin.projectToAll;
-    copy->blobFxEnabled=origin.blobFxEnabled;copy->blobLegacy=origin.blobLegacy;copy->blobValues=origin.blobValues;
+    copy->depthFx=origin.depthFx;copy->depthQuality=origin.depthQuality;copy->depthSmoothing=origin.depthSmoothing;copy->blobFxEnabled=origin.blobFxEnabled;copy->blobLegacy=origin.blobLegacy;copy->blobValues=origin.blobValues;
     copy->blobThreshold=origin.blobThreshold;
     copy->blobBlur=origin.blobBlur;
     copy->blobLength=origin.blobLength;
@@ -8241,12 +9019,21 @@ static bool map_source_to_output(const Layer& origin,Window& out,bool fullScreen
     copy->blobWormGrow=origin.blobWormGrow;
 
     center_quad(*copy,out.width*.5f,out.height*.5f,float(out.width),float(out.height));
-    if(!layer_init(*copy,origin.source)){
+    if(tl_playable(origin) && origin.media){
+        // Same logical group: share the active decoder even after a replacement.
+        copy->source=origin.source;copy->media=origin.media;copy->pipeline=origin.pipeline;
+        copy->appsink=origin.appsink;copy->bus=origin.bus;
+    }else if(!layer_init(*copy,origin.source)){
         delete copy;return false;
     }
     copy->visible=origin.visible;copy->influence=origin.influence;
+    if(tl_playable(origin)&&copy->pipeline==origin.pipeline){
+        copy->paused=origin.paused;copy->manualPauseActive=origin.manualPauseActive;
+        copy->pausedByAll=origin.pausedByAll;copy->pausedBeforeAll=origin.pausedBeforeAll;
+        copy->manualPauseSince=origin.manualPauseSince;
+    }
     copy->blend=origin.blend;copy->flipX=origin.flipX;copy->flipY=origin.flipY;
-    copy->brightness=origin.brightness;copy->saturation=origin.saturation;
+    copy->highlights=origin.highlights;copy->brightness=origin.brightness;copy->contrast=origin.contrast;copy->saturation=origin.saturation;
     if(fullScreen){
         copy->corners[0]={0.f,0.f};copy->corners[1]={float(out.width),0.f};
         copy->corners[2]={float(out.width),float(out.height)};
@@ -8408,6 +9195,19 @@ static bool timeline_reorder_sources(size_t from,size_t to);
 // ----- Offline-LAN-Fernbedienung: Status & commands run in MAPPER main thread.
 // Security boundary: Web server only sends loopback UDP. IDs and parameters
 // are revalidated here; no untrusted request ever touches a raw pointer.
+static std::string source_display_name(const Layer& l){
+    if(pm_ip_camera::is_source(l.source))return "IP-KAMERA";
+    auto path=std::filesystem::path(l.source);
+    std::string name=path.filename().string();
+    if(l.source.find("/media-proxies/")!=std::string::npos || l.source.find("/performance-proxies/")!=std::string::npos){
+        const std::string stem=path.stem().string();const auto dash=stem.rfind('-');
+        if(dash!=std::string::npos){const auto hash=stem.substr(dash+1);
+            if((hash.size()==10||hash.size()==16)&&hash.find_first_not_of("0123456789abcdef")==std::string::npos)
+                name=stem.substr(0,dash);
+        }
+    }
+    return name.empty()?l.source:name;
+}
 static Layer* remote_find_source(uint64_t group){
     if(!group)return nullptr;
     Layer* candidate=nullptr;
@@ -8417,6 +9217,143 @@ static Layer* remote_find_source(uint64_t group){
         }
     }
     return candidate;
+}
+// One logical selection for native clicks, tools, keyboard and Remote.
+// Each output prefers its local instance, then the shared canvas source;
+// all unrelated sources are deselected. Never select from a status poll.
+static void select_source_globally(Layer* chosen){
+    if(!chosen || !chosen->sourceGroup)return;
+    const uint64_t group=chosen->sourceGroup;
+    g_editorSelectedGroup=group;
+    g_remoteSelectedGroup=group;
+    if(g_timelineTool)g_timelineTool->timelineTarget=chosen;
+    for(Window* w:g_windows){
+        if(!w || w->isOverviewTool || w->isTimelineTool || w->externalDrag || w->dragMode!=DRAG_NONE)continue;
+        int local=-1;
+        for(size_t i=0;i<w->layers.size();++i)
+            if(w->layers[i]->sourceGroup==group && renderable_editor_layer(*w,w->layers[i])){
+                local=int(i);break;
+            }
+        w->activeLayer=local;
+        w->externalMedia=nullptr;
+        if(local>=0)continue;
+        // An external pointer is only valid in the same texture share group.
+        for(Window* owner:g_windows){
+            if(!owner || owner==w || owner->isOverviewTool || owner->isTimelineTool || owner->shareGroup!=w->shareGroup)continue;
+            for(Layer* layer:owner->layers)
+                if(layer->sourceGroup==group && layer->canvasMapped && renderable_editor_layer(*owner,layer)){
+                    w->externalMedia=layer;break;
+                }
+            if(w->externalMedia)break;
+        }
+    }
+}
+// Stage a replacement decoder before changing any mapping. The old video stays
+// attached until the candidate actually supplies a frame and finite duration.
+struct PMVideoReplacement {
+    uint64_t group=0;
+    std::string previous,path,session,upload;
+    std::shared_ptr<SharedMediaSource> media;
+    std::weak_ptr<SharedMediaSource> previousMedia;
+    uint32_t started=0;bool blob=false;
+};
+static PMVideoReplacement g_replacement;
+static uint64_t g_replacementStatusGroup=0;
+static std::string g_replacementStatus;
+static void replacement_result(const std::string& upload,const std::string& message){
+    fprintf(stderr,"[Video-Austausch] %s\n",message.c_str());
+    g_replacementStatus=message=="Video ausgetauscht"?"VIDEO AUSGETAUSCHT":"AUSTAUSCH: LOG PRUEFEN";
+    if(!upload.empty()){
+        if(g_remoteImportResults.size()>=128)g_remoteImportResults.erase(g_remoteImportResults.begin());
+        g_remoteImportResults[upload]=message;
+        ++g_remoteImportRevision;g_remoteImportMessage=message;
+    }
+}
+static bool replacement_video_path(const std::string& path){
+    const std::filesystem::path p(path);
+    std::string ext=p.extension().string();
+    std::transform(ext.begin(),ext.end(),ext.begin(),[](unsigned char c){return char(std::tolower(c));});
+    static const std::set<std::string> formats={".mp4",".m4v",".mov",".mkv",".avi",".webm",".ogv",".mpg",".mpeg",".mts",".m2ts"};
+    return p.is_absolute() && formats.count(ext) && path.find_first_of("\"\\\r\n")==std::string::npos ;
+}
+static bool replacement_start(Layer& chosen,const std::string& path,const std::string& upload={}){
+    auto fail=[&](const char* msg){replacement_result(upload,msg);return false;};
+    if(g_replacement.media)return fail("Video-Austausch bereits aktiv");
+    g_replacementStatusGroup=chosen.sourceGroup;
+    std::error_code ec;
+    if(!std::filesystem::is_regular_file(path,ec)||ec)return fail("Neue Videodatei nicht gefunden");
+    if(!tl_playable(chosen)||!chosen.media||!replacement_video_path(chosen.source)||!replacement_video_path(path)||path==chosen.source)
+        return fail("Bitte eine andere lokale Videodatei waehlen");
+    Layer probe;probe.sourceGroup=chosen.sourceGroup;probe.blobFxEnabled=chosen.blobFxEnabled;
+    if(!layer_init(probe,path,true)||!probe.media||!probe.pipeline)return fail("Neues Video nicht ladbar; bisheriges bleibt erhalten");
+    if(chosen.blobFxEnabled){
+        if(GstElement* blob=gst_bin_get_by_name(GST_BIN(probe.pipeline),"blobfilter")){
+            pm_blob_filter_properties(blob,chosen);gst_object_unref(blob);
+        }
+    }
+    g_replacement={chosen.sourceGroup,chosen.source,path,g_statePath,upload,probe.media,chosen.media,SDL_GetTicks(),chosen.blobFxEnabled};
+    g_replacementStatus="VIDEO WIRD GEPRUEFT ...";
+    return true;
+}
+static void replacement_tick(){
+    if(!g_replacement.media)return;
+    auto& job=g_replacement;
+    auto fail=[&](const char* msg){replacement_result(job.upload,msg);job={};};
+    Layer* chosen=remote_find_source(job.group);
+    if(!chosen||chosen->source!=job.previous||g_statePath!=job.session||chosen->blobFxEnabled!=job.blob||chosen->media!=job.previousMedia.lock()){fail("Quelle wurde geaendert; Austausch abgebrochen");return;}
+    if(GstMessage* msg=gst_bus_pop_filtered(job.media->bus,GST_MESSAGE_ERROR)){
+        gst_message_unref(msg);fail("Decoderfehler; bisheriges Video bleibt erhalten");return;
+    }
+    gint64 duration=0;
+    const bool ready=job.media->serial.load(std::memory_order_acquire)>0 && gst_element_query_duration(job.media->pipeline,GST_FORMAT_TIME,&duration) && duration>0;
+    if(!ready){if(SDL_GetTicks()-job.started>15000u)fail("Neues Video nicht bereit; bisheriges bleibt erhalten");return;}
+    const double seconds=double(duration)/GST_SECOND;
+    auto& track=g_tlTracks[job.group];track.reset(false);
+    // Keep marker IDs and their times. Out-of-range markers stay stored but cannot fire.
+    for(Window* owner:g_windows)for(Layer* l:owner->layers){
+        if(l->sourceGroup!=job.group||l->source!=job.previous)continue;
+        if(g_preview.pid>0 && g_preview.media.lock()==l->media)pm_preview_cancel();
+        l->source=job.path;l->media=job.media;l->pipeline=job.media->pipeline;l->appsink=job.media->appsink;l->bus=job.media->bus;
+        l->mediaSeen=~uint64_t(0);l->aspectSet=true;l->userMoved=true;l->canvasAspectPending=false;
+        l->depthRunner.reset();l->depthOutputSeen=~uint64_t(0);l->influenceSerial=~uint64_t(0);l->influencePrevious.clear();l->influenceDetected.clear();
+        if(l->loopPauseWaiting && !l->explicitlyHidden)l->visible=true;
+        l->loopPauseWaiting=false;l->loopPauseUntil=0;l->triggerWait=0;l->fileTriggerActive=false;l->triggerActive=false;
+        if(l->playtimeStart>=seconds-.05)l->playtimeStart=0;
+        if(l->playtimeMax>0)l->playtimeMax=std::min(l->playtimeMax,seconds);
+        if(l->playtimeMax>0 && l->playtimeMax<=l->playtimeStart)l->playtimeMax=0;
+        const double length=(l->playtimeMax>0?l->playtimeMax:seconds)-l->playtimeStart;
+        l->fadeIn=std::min(l->fadeIn,length);l->fadeOut=std::min(l->fadeOut,length);
+        l->blurStart=std::min(l->blurStart,length);l->blurEnd=std::min(l->blurEnd,length);
+        l->currentDur=seconds;l->currentPos=l->playtimeStart;l->awaitFrame=false;
+    }
+    // Keep the normal cache entry for future clones; never replace the cache of
+    // another already-running logical group that happens to use this path.
+    const std::string key=chosen->blobFxEnabled?job.path+"#fxblobgroup="+std::to_string(job.group):job.path;
+    if(g_mediaSources[key].expired())g_mediaSources[key]=job.media;
+    job.media->cachedDur=seconds;job.media->cachedPos=chosen->playtimeStart;
+    gst_element_seek(job.media->pipeline,chosen->rate,GST_FORMAT_TIME,
+        GstSeekFlags(GST_SEEK_FLAG_FLUSH|GST_SEEK_FLAG_ACCURATE),GST_SEEK_TYPE_SET,
+        gint64(chosen->playtimeStart*GST_SECOND),GST_SEEK_TYPE_SET,
+        gint64((chosen->playtimeMax>0?chosen->playtimeMax:seconds)*GST_SECOND));
+    if(chosen->paused||(!chosen->visible&&(chosen->micEnabled||chosen->espMask)))gst_element_set_state(job.media->pipeline,GST_STATE_PAUSED);
+    else gst_element_set_state(job.media->pipeline,GST_STATE_PLAYING);
+    replacement_result(job.upload,save_state(g_statePath,true)?"Video ausgetauscht":"Video ausgetauscht; Session konnte nicht gespeichert werden");
+    job={};
+}
+static void replacement_choose(Layer& chosen){
+    if(!g_editMode)return;
+    const auto path=pick_file_zenity();if(path.empty())return;
+    if(!replacement_start(chosen,path))SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING,"MOPPER · VIDEO AUSTAUSCHEN","Bitte ein anderes, gueltiges lokales Video waehlen. Konsole pruefen.",nullptr);
+}
+static void replacement_remote(const std::string& command){
+    std::istringstream in(command);std::string verb,filename,extra;uint64_t group=0;
+    if(!(in>>verb>>group>>filename)||(in>>extra)||verb!="RPL"||!group||filename.empty()||filename.size()>120||filename[0]=='.'||filename.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")!=std::string::npos)return;
+    if(g_remoteImportResults.count(filename)||g_replacement.upload==filename)return;
+    Layer* chosen=remote_find_source(group);
+    const auto root=g_sessionManager.project_root,dir=root/"remote-uploads",path=dir/filename;
+    std::error_code ec;
+    if(!chosen||!pm_project::ready(root)||std::filesystem::is_symlink(dir,ec)||ec||std::filesystem::is_symlink(path,ec)||ec){replacement_result(filename,"Quelle oder Upload nicht verfuegbar");return;}
+    replacement_start(*chosen,path.string(),filename);
 }
 // Relative, rate-limited touch pad commands. Browser sends increments only while
 // a finger is down: network disconnect cannot leave a moving layer behind.
@@ -8486,11 +9423,95 @@ static bool remote_transform(uint64_t group,const std::string& mode,double a,dou
 // REMOTE projector edits use the same viewport (viewCrop.sourceUV) and
 // independent projectorWarp[] as native O. The browser cannot move SDL windows.
 static void apply_projector_warp(Window& output,Layer& viewport);
+static bool reset_projection_crop(Window& output);
 static Window* remote_output(uint64_t id){
     if(id>UINT32_MAX)return nullptr;
     for(Window* w:g_windows)if(w && !w->isOverviewTool && !w->isTimelineTool && w->sdlId==id &&
          w->outputEnabled)return w;
     return nullptr;
+}
+// Direct preview controls share the native output/canvas coordinate system.
+#include "pm_preview_gesture.h"
+static bool canvas_media_screen_to_uv(Window&,float,float,Vec2&);
+static bool canvas_media_screen_corners(Window&,const Layer&,Vec2[4]);
+static PmProjectiveQuad remote_preview_warp(const Window& w){
+    if(!w.projectorWarpReady)return {};
+    float c[8];for(int k=0;k<4;++k){c[2*k]=w.projectorWarp[k].x*w.width;c[2*k+1]=w.projectorWarp[k].y*w.height;}
+    return pm_projective_quad(c);
+}
+static Layer* remote_preview_pick(Window& w,float x,float y){
+    Layer* best=nullptr;
+    const auto warp=remote_preview_warp(w);
+    for(Window* owner:g_windows)if(owner && !owner->isOverviewTool && !owner->isTimelineTool && owner->shareGroup==w.shareGroup)
+        for(Layer* l:owner->layers){
+            if(!l || !l->sourceGroup || !l->visible || l->awaitFrame || l->canvasLocked || l==owner->editorOutputLayer || shadowed_shader_legacy(l))continue;
+            if(!l->canvasMapped && owner!=&w)continue;
+            Vec2 pts[4];
+            if(l->canvasMapped){if(!canvas_media_screen_corners(w,*l,pts))continue;}
+            else for(int k=0;k<4;++k){
+                pts[k]=l->corners[k];double wx,wy;
+                if(warp.valid && pm_quad_to_screen(warp,pts[k].x/std::max(1,w.width),pts[k].y/std::max(1,w.height),wx,wy))pts[k]={float(wx),float(wy)};
+            }
+            if(point_in_quad(pts,x,y) && (!best || l->zOrder>=best->zOrder))best=l;
+        }
+    return best;
+}
+struct PMPreviewGesture { uint64_t nonce=0,source=0,output=0; uint32_t tick=0; bool mapped=false; };
+static PMPreviewGesture g_previewGesture;
+static void remote_preview_command(const std::string& verb,uint64_t output,std::istringstream& iss){
+    Window* w=remote_output(output);if(!w)return;
+    std::string extra;
+    auto coordinate=[](double v){return std::isfinite(v)&&v>=-2&&v<=3;};
+    if(verb=="LGA"){
+        double x,y;if(!(iss>>x>>y)||(iss>>extra)||!coordinate(x)||!coordinate(y)||x<0||x>1||y<0||y>1)return;
+        SDL_Rect r,b;if(!remote_light_output_rect(*w,r)||!remote_light_bounds(b))return;
+        g_remoteLightX=float((r.x+x*r.w-b.x)/b.w);g_remoteLightY=float((r.y+y*r.h-b.y)/b.h);
+        g_remoteLightTick=SDL_GetTicks();return;
+    }
+    uint64_t nonce=0;if(!(iss>>nonce)||!nonce||nonce>UINT32_MAX)return;
+    if(verb=="PGB"){
+        double x,y;if(!(iss>>x>>y)||(iss>>extra)||!coordinate(x)||!coordinate(y)||x<0||x>1||y<0||y>1)return;
+        g_previewGesture={};
+        if(Layer* l=remote_preview_pick(*w,float(x*w->width),float(y*w->height))){
+            g_previewGesture={nonce,l->sourceGroup,output,SDL_GetTicks(),l->canvasMapped};
+            select_source_globally(l);
+        }
+        return;
+    }
+    if(nonce!=g_previewGesture.nonce||output!=g_previewGesture.output||SDL_GetTicks()-g_previewGesture.tick>30000u)return;
+    int count=0;double p[8];if(!(iss>>count)||(count!=1&&count!=2))return;
+    for(double& f:p)if(!(iss>>f)||!coordinate(f))return;
+    if(iss>>extra)return;
+    Layer* l=nullptr;
+    if(g_previewGesture.mapped)l=remote_find_source(g_previewGesture.source);
+    else for(Layer* candidate:w->layers)if(candidate && candidate->sourceGroup==g_previewGesture.source&&!candidate->canvasMapped){l=candidate;break;}
+    if(!l || l->canvasLocked || l->canvasMapped!=g_previewGesture.mapped)return;
+    g_previewGesture.tick=SDL_GetTicks();
+    const double sx=l->canvasMapped?std::max(1,g_canvasW):1,sy=l->canvasMapped?std::max(1,g_canvasH):1;
+    const auto warp=remote_preview_warp(*w);
+    auto point=[&](int i,pm_preview_gesture::Point& v){
+        double x=p[i]*w->width,y=p[i+1]*w->height;
+        if(l->canvasMapped){Vec2 uv;if(!canvas_media_screen_to_uv(*w,float(x),float(y),uv))return false;x=uv.x*sx;y=uv.y*sy;}
+        else if(warp.valid){double u,t;if(!pm_screen_to_quad(warp,x,y,u,t))return false;x=u*w->width;y=t*w->height;}
+        v={x,y};return std::isfinite(x)&&std::isfinite(y);
+    };
+    pm_preview_gesture::Point a,b,c,d;
+    if(!point(0,a)||!point(2,b)||!point(4,c)||!point(6,d))return;
+    Vec2* corners=l->canvasMapped?l->canvasCorners:l->corners;
+    Vec2 next[4];
+    const double W=l->canvasMapped?sx:w->width,H=l->canvasMapped?sy:w->height;
+    if(W<=0||H<=0)return;
+    for(int k=0;k<4;++k){
+        pm_preview_gesture::Point v;
+        if(!pm_preview_gesture::map(a,b,c,d,count==2,{corners[k].x*sx,corners[k].y*sy},v)||
+           std::abs(v.x)>W*16||std::abs(v.y)>H*16)return;
+        next[k]={float(v.x/sx),float(v.y/sy)};
+    }
+    const double width=std::hypot((next[1].x-next[0].x)*sx,(next[1].y-next[0].y)*sy);
+    const double height=std::hypot((next[3].x-next[0].x)*sx,(next[3].y-next[0].y)*sy);
+    if(width<W*.002||height<H*.002||width>W*8||height>H*8)return;
+    std::copy(next,next+4,corners);l->userMoved=true;
+    if(l->canvasMapped){canvas_media_propagate_group(*l);canvas_media_refresh_all_local();}
 }
 static bool remote_valid_warp(const Vec2 pts[4]){
     float first=0;
@@ -8549,6 +9570,9 @@ static void remote_projector_command(const std::string& verb,uint64_t id,std::is
         w->projectorWarpReady=true;
         apply_projector_warp(*w,*crop);
         canvas_media_refresh_all_local();
+    }else if(verb=="OCR"){
+        std::string extra;if(w->projectionLocked || (iss>>extra))return;
+        reset_projection_crop(*w);
     }else if(verb=="ORS"){
         std::string extra;if(w->projectionLocked || (iss>>extra))return;
         for(int k=0;k<4;k++)w->projectorWarp[k]={float(k==1||k==2),float(k>=2)};
@@ -8563,10 +9587,117 @@ static void remote_projector_command(const std::string& verb,uint64_t id,std::is
 }
 // Use the same global mode switch as the native RUN / EDIT control.
 static void set_edit_mode_global(bool enabled);
+static void set_remote_edit_mode(bool enabled);
+// Scoped remote resets: one source group, not the whole scene.
+static void remote_reset_source(Layer& chosen,const std::string& section){
+    const uint64_t group=chosen.sourceGroup;
+    if(section=="transform" && chosen.canvasLocked)return;
+    if(section=="transform" && chosen.canvasMapped){
+        const float cw=float(std::max(1,g_canvasW)),ch=float(std::max(1,g_canvasH));
+        const int vw=chosen.frame.width>0?chosen.frame.width:chosen.texW;
+        const int vh=chosen.frame.height>0?chosen.frame.height:chosen.texH;
+        const float aspect=vw>0&&vh>0?float(vw)/vh:16.f/9.f;
+        const float width=std::min(.42f*cw,.84f*ch*aspect)/cw;
+        const float height=width*cw/aspect/ch;
+        const float x=.5f-width*.5f,y=.5f-height*.5f;
+        chosen.canvasCorners[0]={x,y};chosen.canvasCorners[1]={x+width,y};
+        chosen.canvasCorners[2]={x+width,y+height};chosen.canvasCorners[3]={x,y+height};
+        chosen.canvasFreeScale=false;chosen.fullformatSaved=false;chosen.canvasAspectPending=false;
+        canvas_media_propagate_group(chosen);
+    }
+    std::set<ShaderModule*> modules;
+    for(Window* owner:g_windows)if(owner && !owner->isOverviewTool && !owner->isTimelineTool)
+        for(Layer* l:owner->layers)if(l && l->sourceGroup==group){
+            if(section=="timeline"){
+                if(l->blurStart>.001 || l->blurEnd>.001)l->blurStrength=0.;
+                l->playtimeStart=l->playtimeMax=l->fadeIn=l->fadeOut=l->blurStart=l->blurEnd=0.;
+                l->pingpong=false;l->rate=1.;
+                l->loopPauseMin=l->loopPauseMax=l->triggerDelayMin=l->triggerDelayMax=0.;l->loopPauseMode=0;
+            }else if(section=="transform"){
+                if(!l->canvasMapped){
+                    center_quad(*l,owner->width*.5f,owner->height*.5f,owner->width*.42f,owner->width*.42f*9.f/16.f);
+                    layer_fit_aspect(*l,owner->width,owner->height,l->frame.width>0?l->frame.width:l->texW,l->frame.height>0?l->frame.height:l->texH);
+                }
+                l->userMoved=true;l->flipX=l->flipY=false;
+            }else if(section=="params"){
+                l->highlights=l->brightness=l->contrast=l->saturation=l->invert=0.;l->blend=BM_NORMAL;
+                l->blurStrength=l->maskInset=l->maskRound=l->maskSoft=0.;
+                l->lumaMode=0;l->lumaThreshold=.20;l->lumaSoftness=.06;
+                if(pm_blob_active(*l))for(const auto& c:pm_blob_controls())pm_blob_set(*l,c,c.initial);
+                if(l->shaderModule && modules.insert(l->shaderModule.get()).second){
+                    auto& m=*l->shaderModule;
+                    const auto controls=m.controls;
+                    for(const auto& c:controls){
+                        if(auto* a=module_lfo(m,c.param)){a->source=0;a->low=c.minimum;a->high=c.maximum;}
+                        if(c.step>0 && c.maximum>c.minimum)module_set_parameter(m,c.param,param_snap(c,c.initial));
+                    }
+                }
+            }
+        }
+    if(section=="transform")canvas_media_refresh_all_local();
+    if(section=="timeline" && tl_playable(chosen) && !chosen.paused && !chosen.triggerWait && !chosen.loopPauseWaiting && !(chosen.media && chosen.media->mappingStill.load()))layer_restart_segment(chosen);
+    save_state(g_statePath,true);
+}
+static double timeline_duration(const Layer& l);
+static void remote_conversion_start();
+static void remote_keyboard_command(std::istream& in);
+static bool remote_conversion_busy();
+static std::string remote_conversion_json();
 static void remote_command(const std::string& cmd){
     std::istringstream iss(cmd);
     std::string verb;uint64_t group=0;
     if(!(iss>>verb>>group) || !group)return;
+    if(verb=="KEY" && group==1){remote_keyboard_command(iss);return;}
+    if(verb=="CVR" && group==1){std::string extra;if(!(iss>>extra))remote_conversion_start();return;}
+    if(verb=="LGA"||verb=="PGB"||verb=="PGM"){remote_preview_command(verb,group,iss);return;}
+    if(verb=="PRV" && group==1){
+        int mode=-1;uint32_t target=0;std::string extra;
+        if((iss>>mode)&&mode>=0&&mode<=4){if(!(iss>>target)){if(!iss.eof())return;iss.clear();}if(!(iss>>extra)){g_remotePreviewMode=mode;g_remotePreviewTarget=target;g_remotePreviewLease=SDL_GetTicks();}}
+        return;
+    }
+    if(verb=="PWR" && group==1){
+        std::string action,extra;
+        if(!(iss>>action)||(iss>>extra)||(action!="reboot" && action!="shutdown")||!g_remotePowerRequest.empty())return;
+        ++g_remotePowerRevision;
+        if(remote_conversion_busy()){
+            g_remotePowerMessage="Konvertierung aktiv; Systemaktion bitte danach erneut anfordern.";
+            return;
+        }
+        g_remotePowerMessage=action=="reboot"?"Neustart wird vorbereitet …":"Herunterfahren wird vorbereitet …";
+        g_remotePowerRequest=action;
+        return;
+    }
+    if(verb=="TST" && group==1){
+        int v=-1;std::string extra;
+        if((iss>>v)&&!(iss>>extra)&&(v==0||v==1)&&g_testPattern!=(v==1))toggle_global_test_pattern();
+        return;
+    }
+    if((verb=="AOF" || verb=="AON") && group==1){
+        std::string extra;if(iss>>extra)return;
+        const bool on=verb=="AON";
+        std::set<uint64_t> groups;for(Layer* l:timeline_sources())if(l->sourceGroup)groups.insert(l->sourceGroup);
+        for(Window* owner:g_windows)if(owner && !owner->isOverviewTool && !owner->isTimelineTool)
+            for(Layer* l:owner->layers)if(l && groups.count(l->sourceGroup)){l->visible=on;l->explicitlyHidden=!on;}
+        save_state(g_statePath,true);return;
+    }
+    if(verb=="LGC" && group==1){std::string extra;if(!(iss>>extra))remote_light_center();return;}
+    if(verb=="LGS" && group==1){
+        double delta=0;std::string extra;
+        if((iss>>delta)&&!(iss>>extra)&&std::isfinite(delta)&&std::abs(delta)<=.12){
+            g_remoteLightRadius=pm_cursor::radius(g_remoteLightRadius*std::exp(float(delta)));
+            g_remoteLightTick=SDL_GetTicks();
+        }return;
+    }
+    if(verb=="LGT"){
+        double dx=0,dy=0;std::string extra;
+        if(group>UINT32_MAX || !(iss>>dx>>dy)||(iss>>extra)||!std::isfinite(dx)||!std::isfinite(dy)||std::abs(dx)>.04||std::abs(dy)>.04)return;
+        SDL_Rect b;if(!remote_light_bounds(b))return;
+        g_remoteLightX=std::clamp(g_remoteLightX+float(dx),0.f,1.f);
+        g_remoteLightY=std::clamp(g_remoteLightY+float(dy),0.f,1.f);
+        g_remoteLightTick=SDL_GetTicks();return;
+    }
+    if(verb=="LGO" && group==1){g_remoteLightTick=0;return;}
+    if(verb=="ALP" && group==1){int v=-1;std::string extra;if((iss>>v)&&!(iss>>extra)&&(v==0||v==1))all_pause_set(v==1);return;}
     if(verb=="MNT" && group==1){
         int enabled=-1;std::string extra;
         if(!(iss>>enabled)||(iss>>extra)||(enabled!=0&&enabled!=1))return;
@@ -8591,13 +9722,13 @@ static void remote_command(const std::string& cmd){
         return;
     }
     if(verb=="SSV" && group==1){
-        std::string extra;if((iss>>extra)||!g_editMode ||g_statePath.empty())return;
+        std::string extra;if((iss>>extra)||g_statePath.empty())return;
         save_state(g_statePath,true);return;
     }
     if(verb=="MOD" && group==1){
         std::string mode,extra;
         if(!(iss>>mode) || (iss>>extra) || (mode!="run" && mode!="edit"))return;
-        set_edit_mode_global(mode=="edit");
+        set_remote_edit_mode(mode=="edit");
         return;
     }
     if(verb=="UPL" && group==1){
@@ -8611,11 +9742,9 @@ static void remote_command(const std::string& cmd){
         if(allowed.count(suffix)==0)return;
         ++g_remoteImportRevision;
         g_remoteImportMessage="Import fehlgeschlagen";
-        // Avoid adding a surprise layer to a running performance.
-        if(!g_editMode){g_remoteImportMessage="Zum Hinzufuegen zuerst EDIT waehlen";return;}
-        const char* home=std::getenv("HOME");
-        if(!home || !*home)return;
-        std::filesystem::path dir=std::filesystem::path(home)/".local/share/MAPPER/remote-uploads";
+        const auto root=g_sessionManager.project_root;
+        if(!pm_project::ready(root)){g_remoteImportMessage="Projektordner nicht erreichbar";return;}
+        std::filesystem::path dir=root/"remote-uploads";
         std::error_code ec;
         if(std::filesystem::is_symlink(dir,ec) || ec)return;
         const std::filesystem::path path=dir/filename;
@@ -8623,30 +9752,38 @@ static void remote_command(const std::string& cmd){
         Window* target=(g_editor && g_editor->sdl && g_editor->outputEnabled && !g_editor->isOverviewTool)?g_editor:nullptr;
         if(!target)for(Window* w:g_windows)if(w && w->sdl && w->outputEnabled && !w->isOverviewTool && !w->isTimelineTool){target=w;break;}
         if(!target){g_remoteImportMessage="Kein aktiver MOPPER-Ausgang";return;}
+        try{
         if(add_layer(*target,path.string(),target->width*.5f,target->height*.5f)){
-            if(!target->layers.empty())g_remoteSelectedGroup=target->layers.back()->sourceGroup;
-            save_state(g_statePath,true);
-            g_remoteImportMessage="Medium hinzugefuegt";
+            if(!target->layers.empty())select_source_globally(target->layers.back());
+            g_remoteImportMessage=save_state(g_statePath,true)?"Medium hinzugefuegt":"Medium geladen; Session konnte nicht gespeichert werden";
+        }
+        }catch(const std::exception& e){
+            fprintf(stderr,"[REMOTE] Importfehler: %s\n",e.what());
+            g_remoteImportMessage="Import fehlgeschlagen; Konsole pruefen";
         }
         return;
     }
-    if(verb=="OCP"||verb=="OWP"||verb=="ORS"||verb=="OLK"||
+    if(verb=="OCP"||verb=="OWP"||verb=="ORS"||verb=="OCR"||verb=="OLK"||
        verb=="OEM"||verb=="OEF"||verb=="OES"){
         remote_projector_command(verb,group,iss);return;
     }
     Layer* l=remote_find_source(group);
     if(!l)return;
-    if(verb=="SEL"){
-        g_remoteSelectedGroup=group;
-        if(g_timelineTool)g_timelineTool->timelineTarget=l;
+    if(verb=="RST"){
+        std::string section,extra;
+        if((iss>>section)&&!(iss>>extra)&&(section=="timeline"||section=="transform"||section=="params"))remote_reset_source(*l,section);
         return;
     }
-    // REMOTE: never delete or rearrange layers during a running performance.
+    if(verb=="SEL"){
+        select_source_globally(l);
+        return;
+    }
+    // REMOTE: explicit authenticated edits also work in RUN (stealth edit).
     // This is source-group based, not local-window based: one listed source can
     // have several mapping instances on different output windows.
     if(verb=="DEL"){
         std::string extra;
-        if(!g_editMode || (iss>>extra))return;
+        if(iss>>extra)return;
         std::set<Layer*> victims;
         for(Window* owner:g_windows)if(owner && !owner->isOverviewTool && !owner->isTimelineTool)
             for(Layer* other:owner->layers)
@@ -8681,7 +9818,7 @@ static void remote_command(const std::string& cmd){
     }
     if(verb=="DRG"){
         uint64_t target=0;std::string position,extra;
-        if(!g_editMode || !(iss>>target>>position) || (iss>>extra) ||
+        if(!(iss>>target>>position) || (iss>>extra) ||
            !target || target==group || (position!="before" && position!="after"))return;
         auto order=timeline_sources();
         auto findGroup=[&](uint64_t id){return std::find_if(order.begin(),order.end(),
@@ -8702,7 +9839,6 @@ static void remote_command(const std::string& cmd){
     if(verb=="TRG"){
         // Bind remote trigger settings to the same persisted Layer fields used
         // by desktop ESP picker and MIC pie; no separate browser-only routing.
-        if(!g_editMode)return;
         std::string kind,extra;if(!(iss>>kind))return;
         std::vector<Layer*> copies;
         for(Window* owner:g_windows)if(owner && !owner->isOverviewTool && !owner->isTimelineTool)
@@ -8715,6 +9851,7 @@ static void remote_command(const std::string& cmd){
             const uint32_t bit=uint32_t(1)<<id;
             for(Layer* other:copies){
                 if(on)other->espMask|=bit;else other->espMask&=~bit;
+                other->triggerWait=0;
                 if(other->espMask){
                     if(timed_visual_source(*other) && other->playtimeMax<=0)other->playtimeMax=5.0;
                     other->visible=false;other->fileTriggerActive=false;
@@ -8731,7 +9868,7 @@ static void remote_command(const std::string& cmd){
                 if(other->isShader)continue;
                 other->micEnabled=on!=0;other->micAbove=false;other->micLastEvent=0;
                 other->micSwitchOn=false;other->micSwitchFadeFrom=0.f;
-                other->micSwitchStart=SDL_GetTicks();other->fileTriggerActive=false;
+                other->micSwitchStart=SDL_GetTicks();other->fileTriggerActive=false;other->triggerWait=0;
                 if(on){
                     if(timed_visual_source(*other)&&other->playtimeMax<=0)other->playtimeMax=5.0;
                     other->visible=false;
@@ -8749,7 +9886,7 @@ static void remote_command(const std::string& cmd){
                 other->micSwitchMode=mode=="switch";
                 other->micSwitchOn=false;other->micSwitchFadeFrom=0.f;
                 other->micSwitchStart=SDL_GetTicks();other->triggerActive=false;
-                other->fileTriggerActive=false;
+                other->fileTriggerActive=false;other->triggerWait=0;
                 if(other->micEnabled)other->visible=false;
             }
         }else if(kind=="micThreshold"){
@@ -8790,11 +9927,23 @@ static void remote_command(const std::string& cmd){
         timeline_reorder_sources(current,size_t(int(current)+step));
         return;
     }
-    if(verb=="STILL"){std::string extra;if(!(iss>>extra))pm_preview_toggle(*l);return;}
+    if(verb=="STILL"){std::string extra;if(!(iss>>extra))pm_preview_toggle(*l,true);return;}
+    if(verb=="TLM"){
+        if(g_tlDragging&&g_tlSelectedGroup==group)return;
+        auto found=g_tlTracks.find(group);
+        pm_tl::Track empty;
+        auto& track=found==g_tlTracks.end()?empty:found->second;
+        if(pm_tl::marker_command(track,iss,timeline_duration(*l))){
+            if(found==g_tlTracks.end())g_tlTracks.emplace(group,std::move(empty));
+            if(g_tlSelectedGroup==group){g_tlSelected=-1;g_tlDropdown=g_tlTargetDropdown=false;}
+            save_state(g_statePath,true);
+        }
+        return;
+    }
     if(verb=="SEEK"){
         double seconds=0;std::string extra;
         if((iss>>seconds) && !(iss>>extra) && std::isfinite(seconds) && seconds>=0)
-            pm_timeline_seek(*l,seconds);
+            pm_timeline_seek(*l,seconds,true);
         return;
     }
     if(verb=="CTL"){
@@ -8808,11 +9957,11 @@ static void remote_command(const std::string& cmd){
                 // Mirror layers may use the same shared GStreamer decoder.
                 // Set the state once, then synchronize the layer flags.
                 if(l->paused!=desired)layer_toggle_pause(*l);
-                for(Window* owner:g_windows)if(!owner->isOverviewTool)
-                    for(Layer* other:owner->layers)if(other->sourceGroup==group)
-                        other->paused=desired;
+                if(!tl_playable(*l))for(Window* owner:g_windows)if(!owner->isOverviewTool)
+                    for(Layer* other:owner->layers)if(other->sourceGroup==group)other->paused=desired;
             }else return;
         }else if(name=="pingpong"){
+            if(!tl_playable(*l))return;
             for(Window* owner:g_windows)if(!owner->isOverviewTool)
                 for(Layer* other:owner->layers)if(other->sourceGroup==group){
                     other->pingpong=desired;
@@ -8822,6 +9971,12 @@ static void remote_command(const std::string& cmd){
         }else return;
         save_state(g_statePath,true);
         return;
+    }
+    if(verb=="TWT"){
+        std::string kind,extra;double lo=0,hi=0;
+        if(!(iss>>kind>>lo>>hi)||(iss>>extra)||!tl_playable(*l)||!std::isfinite(lo)||!std::isfinite(hi)||
+           (kind!="after"&&kind!="before")||lo<0||hi<lo||hi>(kind=="before"?5.:120.))return;
+        layer_set_wait_range(*l,kind=="before",lo,hi);save_state(g_statePath,true);return;
     }
     if(verb=="TIM"){
         std::string name,extra;double value=0;
@@ -8881,7 +10036,8 @@ static void remote_command(const std::string& cmd){
         std::string name,extra;
         double value=0;
         if(!(iss>>name>>value) || (iss>>extra) || !std::isfinite(value))return;
-        if(!((name=="brightness" && value>=-1 && value<=1) ||
+        if(!(((name=="brightness" || name=="contrast") && value>=-1 && value<=1) ||
+             (name=="highlights" && value>=0 && value<=3) ||
              (name=="saturation" && value>=-1 && value<=1) ||
              (name=="invert" && (value==0||value==1)) ||
              (name=="flipX" && (value==0||value==1)) ||
@@ -8897,6 +10053,8 @@ static void remote_command(const std::string& cmd){
         for(Window* owner:g_windows)if(!owner->isOverviewTool)
             for(Layer* other:owner->layers)if(other->sourceGroup==group){
                 if(name=="brightness")other->brightness=value;
+                else if(name=="highlights")other->highlights=value;
+                else if(name=="contrast")other->contrast=value;
                 else if(name=="saturation")other->saturation=value;
                 else if(name=="invert")other->invert=value;
                 else if(name=="flipX")other->flipX=value!=0;
@@ -8971,17 +10129,29 @@ static void remote_command(const std::string& cmd){
 static std::string remote_status_json(){
     std::ostringstream out;
     out<<"{\"version\":"<<pm_remote::json_escape(pm_running_version())
+       <<",\"keyboard\":true"
        <<",\"fps\":"<<std::max(0.f,g_fps)
        <<",\"videoFps\":"<<std::max(0.f,g_videoFps)
+       <<",\"conversion\":"<<remote_conversion_json()
        <<",\"autostart\":"<<(pm_autostart_enabled()?"true":"false")
        <<",\"shutdownMinutes\":"<<g_shutdownConfiguredMinutes
        <<",\"shutdownRemaining\":"<<(g_shutdownTimer.active()?g_shutdownTimer.remaining_seconds():0)
        <<",\"micLevel\":"<<((g_micTrigger||g_remoteMicPreview)?std::clamp(g_micEnvelope,0.f,1.f):0.f)
        <<",\"micAvailable\":"<<(g_micDevice?"true":"false")
+       <<",\"allPaused\":"<<(g_allPause?"true":"false")
        <<",\"editMode\":"<<(g_editMode?"true":"false")
+       <<",\"testPattern\":"<<(g_testPattern?"true":"false")
+       <<",\"powerMessage\":"<<pm_remote::json_escape(g_remotePowerMessage)
+       <<",\"powerRevision\":"<<g_remotePowerRevision
        <<",\"importRevision\":"<<g_remoteImportRevision
        <<",\"importMessage\":"<<pm_remote::json_escape(g_remoteImportMessage)
-       <<",\"outputs\":";
+       <<",\"importResults\":{";
+    bool firstImport=true;
+    for(const auto& result:g_remoteImportResults){
+        if(!firstImport)out<<",";firstImport=false;
+        out<<pm_remote::json_escape(result.first)<<":"<<pm_remote::json_escape(result.second);
+    }
+    out<<"},\"outputs\":";
     int outputs=0;
     for(Window* w:g_windows)if(!w->isOverviewTool && !w->isTimelineTool && w->outputEnabled)++outputs;
     out<<outputs<<",\"canvas\":{\"width\":"<<g_canvasW<<",\"height\":"<<g_canvasH
@@ -9037,13 +10207,12 @@ static std::string remote_status_json(){
     g_remoteSelectedGroup=selected;
     for(Layer* l:sources){
         if(!first)out<<',';first=false;
-        std::string name=(pm_ip_camera::is_source(l->source)?std::string("IP-KAMERA"):std::filesystem::path(l->source).filename().string());
-        if(name.empty())name=l->source;
-        if(name.size()>80)name=name.substr(0,77)+"...";
+        const std::string name=source_display_name(*l);
         out<<"{\"id\":"<<l->sourceGroup<<",\"name\":"<<pm_remote::json_escape(name)
            <<",\"kind\":"<<pm_remote::json_escape(l->shaderModule?
                    (l->shaderModule->toolTabTitle.empty()?"SHADER":l->shaderModule->toolTabTitle)
                    :(l->source.rfind("camera:",0)==0?"KAMERA":"MEDIUM"))
+           <<",\"replaceVideo\":"<<((tl_playable(*l)&&replacement_video_path(l->source))?"true":"false")
            <<",\"visible\":"<<(l->visible?"true":"false")
            <<",\"mic\":{\"enabled\":"<<(l->micEnabled?"true":"false")
            <<",\"available\":"<<(!l->isShader?"true":"false")
@@ -9064,26 +10233,59 @@ static std::string remote_status_json(){
         const bool canPause=v.pipeline || (v.isShader && v.shaderModule);
         const double knownDuration=(v.currentDur>0.1 && std::isfinite(v.currentDur))?
             v.currentDur:(v.media?v.media->cachedDur:0.0);
-        const bool canTrim=v.pipeline && knownDuration>0.1 &&
-              std::isfinite(knownDuration) && v.source.rfind("camera:",0)!=0;
-        const double duration=canTrim?knownDuration:0.0;
+        const bool live=tl_live(v);
+        const bool canTrim=tl_playable(v)&&knownDuration>.1&&std::isfinite(knownDuration);
+        const double duration=live?tl_live_duration(v):canTrim?knownDuration:0.;
         const double start=canTrim?std::clamp(v.playtimeStart,0.0,std::max(0.0,duration-.1)):0.0;
-        const double end=canTrim?std::clamp(v.playtimeMax>0?v.playtimeMax:duration,start+.1,duration):0.0;
-        const bool paused=v.isShader && v.shaderModule?v.shaderModule->paused:v.paused;
-        const double knownPosition=(v.media?v.media->cachedPos:v.currentPos);
-        const double position=std::isfinite(knownPosition)?std::max(0.0,knownPosition):0.0;
-        out<<"{\"name\":"<<pm_remote::json_escape((pm_ip_camera::is_source(v.source)?std::string("IP-KAMERA"):std::filesystem::path(v.source).filename().string()))
+        const double end=canTrim?std::clamp(v.playtimeMax>0?v.playtimeMax:duration,start+.1,duration):duration;
+        const bool paused=tl_live_media_paused(v);
+        double knownPosition=live?tl_live_position(v):(v.media?v.media->cachedPos:v.currentPos);
+        if(!live&&v.fileTriggerActive&&!g_editMode){
+            const double elapsed=pm_playback_timing::elapsed(layer_playback_tick(v,SDL_GetTicks()),v.fileTriggerStarted);
+            knownPosition=v.rate<0?end-elapsed:start+elapsed;
+        }
+        if(v.triggerWait==1)knownPosition=start;
+        else if(v.triggerWait==2)knownPosition=end;
+        else if(v.loopPauseWaiting)knownPosition=v.rate<0?start:end;
+        const double position=std::isfinite(knownPosition)?std::clamp(knownPosition,0.0,duration):0.0;
+        const auto trackIt=g_tlTracks.find(selected);
+        const pm_tl::Track emptyTrack;
+        const auto& track=trackIt==g_tlTracks.end()?emptyTrack:trackIt->second;
+        bool playing=v.visible&&!paused&&!v.triggerWait&&!v.loopPauseWaiting&&!(v.media&&v.media->mappingStill.load())&&!remote_conversion_busy();
+        if(live)playing=playing&&track.live.wasRunning&&!track.live.paused;
+        else{
+            GstState current=GST_STATE_VOID_PENDING,pending=GST_STATE_VOID_PENDING;
+            if(v.pipeline)gst_element_get_state(v.pipeline,&current,&pending,0);
+            playing=playing&&canTrim&&(current==GST_STATE_PLAYING||pending==GST_STATE_PLAYING);
+        }
+        out<<"{\"name\":"<<pm_remote::json_escape(source_display_name(v))
            <<",\"canPause\":"<<(canPause?"true":"false")
            <<",\"canTrim\":"<<(canTrim?"true":"false")
-           <<",\"canSeek\":"<<(pm_timeline_can_seek(v)?"true":"false")
+           <<",\"canSeek\":"<<(pm_timeline_can_seek(v,true)?"true":"false")
            <<",\"paused\":"<<(paused?"true":"false")
            <<",\"pingpong\":"<<(v.pingpong?"true":"false")
            <<",\"visible\":"<<(v.visible?"true":"false")
            <<",\"duration\":"<<duration
            <<",\"position\":"<<position
+           <<",\"live\":"<<(live?"true":"false")
+           <<",\"running\":"<<(playing?"true":"false")
+           <<",\"rate\":"<<(live?1.0:v.rate)
+           <<",\"markerRevision\":"<<pm_remote::json_escape(pm_tl::marker_revision(track))
+           <<",\"markerDefaultFn\":"<<g_meshRouting.send_fn()
+           <<",\"meshLegacy\":"<<(g_serialLegacy?"true":"false")
+           <<",\"markers\":[";
+        for(size_t i=0;i<track.markers.size();++i){
+            const auto& m=track.markers[i];if(i)out<<',';
+            out<<"{\"id\":"<<m.id<<",\"sec\":"<<std::setprecision(17)<<m.sec<<std::setprecision(6)
+               <<",\"local\":"<<(m.local?"true":"false")<<",\"radio\":"<<(m.radio?"true":"false")
+               <<",\"target\":"<<m.target<<",\"flash\":"<<(m.fired&&SDL_GetTicks()-m.last<650u?"true":"false")<<"}";
+        }
+        out<<"]"
            <<",\"trimStart\":"<<start<<",\"trimEnd\":"<<end
            <<",\"fadeIn\":"<<v.fadeIn<<",\"fadeOut\":"<<v.fadeOut
-           <<",\"blurStart\":"<<v.blurStart<<",\"blurEnd\":"<<v.blurEnd<<"}";
+           <<",\"blurStart\":"<<v.blurStart<<",\"blurEnd\":"<<v.blurEnd
+           <<",\"pauseMin\":"<<v.loopPauseMin<<",\"pauseMax\":"<<v.loopPauseMax
+           <<",\"delayMin\":"<<v.triggerDelayMin<<",\"delayMax\":"<<v.triggerDelayMax<<"}";
     }
     out<<",\"transform\":";
     if(!timelineLayer){out<<"null";}
@@ -9109,17 +10311,19 @@ static std::string remote_status_json(){
            <<",\"angle\":"<<(valid?ang:0.0)<<",\"width\":"<<(valid?size:0.0)
            <<",\"flipX\":"<<(t.flipX?"true":"false")
            <<",\"flipY\":"<<(t.flipY?"true":"false")
-           <<",\"stillAvailable\":"<<((g_editMode && pm_preview_video(t) && (t.currentDur>.1 || t.media->cachedDur>.1))?"true":"false")
+           <<",\"stillAvailable\":"<<((pm_preview_video(t) && (t.currentDur>.1 || t.media->cachedDur>.1))?"true":"false")
            <<",\"stillActive\":"<<((t.media && t.media->mappingStill.load())?"true":"false")
            <<",\"stillBusy\":"<<((g_preview.pid>0 && g_preview.media.lock()==t.media)?"true":"false")
            <<",\"stillOtherBusy\":"<<((g_preview.pid>0 && g_preview.media.lock()!=t.media)?"true":"false")
-           <<",\"stillStatus\":"<<pm_remote::json_escape(g_editMode && g_preview.group==t.sourceGroup?g_preview.status:"")<<"}";
+           <<",\"stillStatus\":"<<pm_remote::json_escape(g_preview.group==t.sourceGroup?g_preview.status:"")<<"}";
     }
     out<<",\"plugin\":\"\",\"controls\":[";
     // Universal MAPPER controls, valid with or without any installed plugin.
     Layer* imageLayer=remote_find_source(selected);
     if(imageLayer){
         out<<"{\"id\":\"brightness\",\"kind\":\"image\",\"label\":\"HELLIGKEIT\",\"min\":-1,\"max\":1,\"step\":0.01,\"value\":"<<imageLayer->brightness<<",\"lfo\":false},";
+        out<<"{\"id\":\"highlights\",\"kind\":\"image\",\"label\":\"LICHTER\",\"min\":0,\"max\":3,\"step\":0.01,\"value\":"<<imageLayer->highlights<<",\"lfo\":false},";
+        out<<"{\"id\":\"contrast\",\"kind\":\"image\",\"label\":\"KONTRAST\",\"min\":-1,\"max\":1,\"step\":0.01,\"value\":"<<imageLayer->contrast<<",\"lfo\":false},";
         out<<"{\"id\":\"saturation\",\"kind\":\"image\",\"label\":\"SAETTIGUNG\",\"min\":-1,\"max\":1,\"step\":0.01,\"value\":"<<imageLayer->saturation<<",\"lfo\":false}";
         out<<",{\"id\":\"invert\",\"kind\":\"image\",\"label\":\"INVERTIEREN\",\"section\":\"BILD\",\"min\":0,\"max\":1,\"step\":1,\"value\":"<<imageLayer->invert<<",\"lfo\":false}";
         out<<",{\"id\":\"blend\",\"kind\":\"image\",\"label\":\"BLEND MODE\",\"section\":\"BILD\",\"min\":0,\"max\":3,\"step\":1,\"value\":"<<int(imageLayer->blend)<<",\"lfo\":false}";
@@ -9175,18 +10379,19 @@ static std::string remote_status_json(){
 // focus issues, no video stream, and works in RUN, O and the tool window.
 static void remote_qr_draw(Window& w){
     const bool showingQr=g_remote.enabled && g_remote.qrVisible;
-    if((!showingQr && !g_remote.failed) || w.sdlId!=g_remoteQrWindow)return;
+    const bool showingPin=g_remote.enabled && g_remote.pinVisible;
+    if((!showingQr&&!showingPin) || w.sdlId!=g_remoteQrWindow)return;
     PMUiScope ui(w,true);
-    g_ownCursorDrawn=true;
+    if(showingQr)g_ownCursorDrawn=true;
     gl_UseProgram(0);
     glDisable(GL_TEXTURE_2D);
     glDisable(GL_SCISSOR_TEST);
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
-    const int maxSide=std::max(80,std::min(w.width-50,w.height-110));
+    const int maxSide=std::max(80,std::min(w.width-50,w.height-170));
     const float side=float(std::clamp(g_remote.qrSide,80,maxSide));
-    const float panelWidth=side+32.f, panelHeight=side+84.f;
+    const float panelWidth=side+32.f, panelHeight=side+142.f;
     const float x=std::clamp(float(w.mouseX)+20.f,4.f,std::max(4.f,float(w.width)-panelWidth-4.f));
     const float y=std::clamp(float(w.mouseY)+20.f,4.f,std::max(4.f,float(w.height)-panelHeight-4.f));
     auto box=[](float left,float top,float width,float height){
@@ -9195,6 +10400,23 @@ static void remote_qr_draw(Window& w){
         glVertex2f(left+width,top+height);glVertex2f(left,top+height);
         glEnd();
     };
+    if(!showingQr){
+        const float scale=std::clamp(float(std::min(w.width,w.height))/110.f,3.5f,9.f);
+        const float bw=std::min(float(w.width)-16.f,std::max(190.f,scale*32.f));
+        const float bh=scale*7.f+65.f,bx=(float(w.width)-bw)*.5f,by=12.f;
+        glColor4f(.015f,.07f,.085f,.96f);box(bx,by,bw,bh);
+        glColor4f(.18f,.86f,.79f,1.f);box(bx,by,bw,3.f);
+        glColor4f(.84f,.97f,.94f,1.f);
+        draw_text(bx+12.f,by+12.f,1.3f,"MOPPER HUB-PIN");
+        const std::string digits=g_remote.qrPin.empty()?"----":g_remote.qrPin;
+        glColor4f(1.f,.92f,.65f,1.f);
+        draw_text(bx+(bw-text_width(scale,digits.c_str()))*.5f,by+32.f,scale,digits.c_str());
+        const int seconds=std::max(0,int((pm_remote::Bridge::PinDisplayMs-std::min(pm_remote::Bridge::PinDisplayMs,SDL_GetTicks()-g_remote.qrStartTick)+999u)/1000u));
+        const std::string remaining="SICHTBAR: "+std::to_string(seconds)+" SEK";
+        glColor4f(.7f,.89f,.88f,1.f);
+        draw_text(bx+12.f,by+bh-17.f,1.f,remaining.c_str());
+        return;
+    }
     glColor4f(.015f,.07f,.085f,.95f);box(x-3.f,y-3.f,panelWidth+6.f,panelHeight+6.f);
     glColor4f(.18f,.86f,.79f,1.f);box(x,y,panelWidth,3.f);
     glColor4f(.84f,.97f,.94f,1.f);
@@ -9229,37 +10451,93 @@ static void remote_qr_draw(Window& w){
     const std::string label=g_remote.failed?"SERVER BEENDT - KONSOLE PRUEFEN":
         (g_remote.qrAddress.empty()?"LOKALES WLAN":g_remote.qrAddress);
     draw_text(x+12.f,qy+side+9.f,.95f,label.c_str());
-    draw_text(x+12.f,qy+side+26.f,.86f,g_remote.failed?
-              "KLICK: HINWEIS SCHLIESSEN":"RAD: GROESSE  /  KLICK: SCHLIESSEN");
+    if(!g_remote.failed){
+        draw_text(x+12.f,qy+side+24.f,1.15f,"HUB-PIN");
+        const float scale=std::clamp(side/42.f,2.4f,6.f);
+        const std::string digits=g_remote.qrPin.empty()?"----":g_remote.qrPin;
+        glColor4f(1.f,.92f,.65f,1.f);
+        draw_text(x+(panelWidth-text_width(scale,digits.c_str()))*.5f,qy+side+42.f,scale,digits.c_str());
+    }
+    glColor4f(.72f,.89f,.88f,1.f);
+    draw_text(x+12.f,qy+side+92.f,.86f,g_remote.failed?
+              "KLICK: HINWEIS SCHLIESSEN":"QR 10 SEK / PIN 45 SEK");
     // Small bright pointer anchor: the panel follows this mouse position.
     glColor4f(.2f,1.f,.91f,1.f);
     box(float(w.mouseX)-3.f,float(w.mouseY)-3.f,6.f,6.f);
 }
+static std::filesystem::path remote_enabled_path(){
+    const char* x=std::getenv("XDG_DATA_HOME");const char* h=std::getenv("HOME");
+    return (x&&*x?std::filesystem::path(x):std::filesystem::path(h?h:".")/".local/share")/"mapper/remote-enabled";
+}
 static void remote_tick(){
     if(!g_remote.enabled)return;
-    g_remote.poll(remote_command);
+    g_remote.poll([](const std::string& command){
+        if(remote_conversion_busy()){
+            if(command.rfind("PWR 1 ",0)==0){remote_command(command);return;}
+            if(command.rfind("UPL 1 ",0)==0 && command.size()>6 && command.size()<=126){
+                if(g_remoteImportResults.size()>=128)g_remoteImportResults.erase(g_remoteImportResults.begin());
+                g_remoteImportResults[command.substr(6)]="Konvertierung aktiv; Import wiederholen";
+            }
+            return;
+        }
+        if(command.rfind("RPL ",0)==0){replacement_remote(command);return;}
+        const std::string prefix="UPL 1 ";
+        if(command.rfind(prefix,0)!=0){remote_command(command);return;}
+        const auto filename=command.substr(prefix.size());
+        if(filename.empty()||filename.size()>120||filename.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")!=std::string::npos)return;
+        if(g_remoteImportResults.count(filename)||std::find(g_remoteImportQueue.begin(),g_remoteImportQueue.end(),filename)!=g_remoteImportQueue.end())return;
+        if(g_remoteImportQueue.size()>=32){if(g_remoteImportResults.size()>=128)g_remoteImportResults.erase(g_remoteImportResults.begin());g_remoteImportResults[filename]="Import-Warteschlange voll";return;}
+        g_remoteImportQueue.push_back(filename);
+    });
     const uint32_t tick=SDL_GetTicks();
+    if(g_remote.enabled&&!remote_conversion_busy()&&!g_remoteImportQueue.empty()&&tick-g_remoteLastImport>=800u){
+        const std::string filename=g_remoteImportQueue.front();
+        g_remoteImportQueue.erase(g_remoteImportQueue.begin());
+        auto before=g_remoteImportRevision;
+        remote_command("UPL 1 "+filename);
+        if(g_remoteImportResults.size()>=128)g_remoteImportResults.erase(g_remoteImportResults.begin());
+        g_remoteImportResults[filename]=g_remoteImportRevision!=before?g_remoteImportMessage:"Import fehlgeschlagen";
+        // A new decoder gets several render turns before starting another.
+        g_remoteLastImport=SDL_GetTicks();
+    }
     g_remote.pollQr(tick);
     if(g_remote.enabled && tick-g_remote.lastPublish>=250)
         g_remote.publish(remote_status_json(),tick);
 }
-static void remote_toggle(SDL_Window* parent){
-    if(g_remote.enabled){g_remote.stop();g_remoteMicPreview=false;
-        if(!g_micTrigger)mic_stop();g_remoteQrDismissClick=false;
-        g_remoteQrWaitForRelease=false;return;}
-    g_remote.failed=false;
-    if(!g_remote.start(".")){
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · REMOTE",
-            "Fernbedienung konnte nicht gestartet werden. Prüfe die Konsole und remote_control.py.",parent);
-        return;
+static bool remote_start_enabled(SDL_Window* parent){
+    if(g_remote.enabled)return true;
+    g_remote.failed=false;g_remoteImportQueue.clear();g_remoteImportResults.clear();
+    if(!pm_project::ready(g_sessionManager.project_root)){
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · REMOTE","Projektordner nicht erreichbar.",parent);return false;
     }
-    // Initial position: the same window/cursor where SYSTEM > REMOTE was clicked.
-    SDL_Window* mouseFocus=SDL_GetMouseFocus();
-    g_remoteQrWindow=SDL_GetWindowID(parent?parent:mouseFocus);
-    g_remoteQrWaitForRelease=true; // activation is in SDL_MOUSEBUTTONDOWN
-    g_remoteQrDismissClick=false;
-    g_remote.qrStartTick=SDL_GetTicks();
-    fprintf(stderr,"[REMOTE] QR offen - wartet auf Loslassen des Aktivierungsklicks\n");
+    if(!g_remote.start(".",(g_sessionManager.project_root/"remote-uploads").string(),!pm_project::is_default(g_sessionManager.project_root))){
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · REMOTE",
+            "Fernbedienung konnte nicht gestartet werden. Prüfe die Konsole.",parent);return false;
+    }
+    g_remote.qrVisible=false;
+    std::error_code ec;std::filesystem::create_directories(remote_enabled_path().parent_path(),ec);
+    std::ofstream flag(remote_enabled_path());flag<<"1\n";flag.close();
+    if(ec||!flag)fprintf(stderr,"[REMOTE] Aktivierung konnte nicht gespeichert werden.\n");
+    return true;
+}
+static void remote_toggle(SDL_Window* parent){
+    if(!g_remote.enabled){remote_start_enabled(parent);return;}
+    std::error_code ec;std::filesystem::remove(remote_enabled_path(),ec);
+    if(ec){SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · REMOTE","Remote-Autostart konnte nicht deaktiviert werden.",parent);return;}
+    g_remote.stop();g_remote.failed=false;g_remoteImportQueue.clear();g_remoteMicPreview=false;
+    if(!g_micTrigger)mic_stop();
+    g_remoteQrDismissClick=false;g_remoteQrWaitForRelease=false;
+}
+static void remote_show_qr(SDL_Window* parent){
+    if(!remote_start_enabled(parent))return;
+    SDL_Window* target=parent?parent:SDL_GetMouseFocus();
+    if(!target)return;
+    g_remoteQrWindow=SDL_GetWindowID(target);
+    g_remote.qrReady=false;g_remote.qrError=false;g_remote.qrLastRead=0;
+    g_remote.requestPairingPin();
+    g_remote.qrVisible=true;g_remoteQrWaitForRelease=(SDL_GetMouseState(nullptr,nullptr)&SDL_BUTTON_LMASK)!=0;
+    g_remoteQrDismissClick=false;g_remote.qrStartTick=SDL_GetTicks();
+    fprintf(stderr,"[REMOTE] QR angezeigt; Remote bleibt beim Schliessen aktiv.\n");
 }
 static bool param_inside(const ParamLayout& p,float x,float y) {
     return x>=p.x && x<=p.x+p.width && y>=p.y && y<=p.y+p.height;
@@ -9304,10 +10582,10 @@ static TimelineLayout timeline_layout(const Window& w){
     const float extra=tool_controls_height(w);
     const float baseHeight=43.f+(w.toolTab==0 ?
         (35.f+(w.timelineSourcesOpen?(std::min(6,std::max(1,int(timeline_sources().size())))*33.f+8.f):0.f)+
-         35.f+(w.timelineSectionOpen?306.f:0.f)+7.f) : 0.f);
+         35.f+(w.timelineSectionOpen?(306.f+(w.timelineTriggersOpen?52.f:26.f)):0.f)+7.f) : 0.f);
     const float docHeight=baseHeight+extra+9.f;
-    const float maxHeight=std::max(320.f,float(w.toolMaxHeight));
-    const float scroll=std::clamp(w.toolScroll,0.f,std::max(0.f,docHeight-maxHeight));
+    const float viewportHeight=pm_tool_geometry::viewport(w.toolManualHeight,w.height,w.toolMaxHeight,docHeight);
+    const float scroll=pm_tool_geometry::scroll(w.toolScroll,docHeight,viewportHeight);
     ui.sourceHeaderY=43.f-scroll;
     ui.sourceRowsY=ui.sourceHeaderY+35.f;
     ui.total=int(timeline_sources().size());
@@ -9316,32 +10594,40 @@ static TimelineLayout timeline_layout(const Window& w){
     ui.sourceRowsHeight=w.timelineSourcesOpen?ui.visible*33.f+8.f:0.f;
     ui.timelineHeaderY=ui.sourceRowsY+ui.sourceRowsHeight;
     ui.timelineBodyY=ui.timelineHeaderY+35.f;
-    ui.totalHeight=std::min(maxHeight,std::max(118.f,docHeight));
+    ui.totalHeight=viewportHeight;
     return ui;
+}
+static void timeline_request_size(Window& w,int width,int height){
+    w.width=std::max(430,width);w.height=std::max(118,height);
+    w.toolExpectedHeight=pm_ui_scale::physical(w.height,w.toolUiScale);
+    SDL_SetWindowSize(w.sdl,pm_ui_scale::physical(w.width,w.toolUiScale),w.toolExpectedHeight);
+}
+static void timeline_accept_wm_size(Window& w,int physicalW,int physicalH){
+    if(physicalW<=0 || physicalH<=0)return;
+    w.toolManualHeight=pm_tool_geometry::manual_after_size(w.toolManualHeight,w.toolExpectedHeight,physicalH);
+    w.width=pm_ui_scale::physical(physicalW,1.f/w.toolUiScale);
+    w.height=pm_ui_scale::physical(physicalH,1.f/w.toolUiScale);
+    w.toolExpectedHeight=physicalH;
 }
 static void timeline_resize_to_sections(Window& w){
     if(!w.isTimelineTool || !w.sdl)return;
     const float top=43.f+(w.toolTab==0 ?
         35.f+(w.timelineSourcesOpen?std::min(6,std::max(1,int(timeline_sources().size())))*33.f+8.f:0.f)+
-        35.f+(w.timelineSectionOpen?306.f:0.f)+7.f : 0.f);
+        35.f+(w.timelineSectionOpen?(306.f+(w.timelineTriggersOpen?52.f:26.f)):0.f)+7.f : 0.f);
     const float all=top+tool_controls_height(w)+9.f;
-    w.toolScroll=std::clamp(w.toolScroll,0.f,std::max(0.f,all-w.toolMaxHeight));
     const int height=int(std::ceil(timeline_layout(w).totalHeight));
-    SDL_SetWindowMinimumSize(w.sdl,
-        pm_ui_scale::physical(430,w.toolUiScale),
-        pm_ui_scale::physical(118,w.toolUiScale));
-    if(w.height!=height){
-        SDL_SetWindowSize(w.sdl,pm_ui_scale::physical(w.width,w.toolUiScale),
-                          pm_ui_scale::physical(height,w.toolUiScale));
-        w.height=height;
-    }
+    w.toolScroll=pm_tool_geometry::scroll(w.toolScroll,all,float(height));
+    int minW=0,minH=0;SDL_GetWindowMinimumSize(w.sdl,&minW,&minH);
+    const int wantedW=pm_ui_scale::physical(430,w.toolUiScale),wantedH=pm_ui_scale::physical(118,w.toolUiScale);
+    if(minW!=wantedW || minH!=wantedH)SDL_SetWindowMinimumSize(w.sdl,wantedW,wantedH);
+    if(!w.toolManualHeight && w.height!=height)timeline_request_size(w,w.width,height);
 }
 struct TimelineBox {float x,y,w,h,tx,tw,py,px,pw;};
 static TimelineBox timeline_box(const Window& w){
     const float width=std::max(340.f,float(w.width)-16.f);
     const float height=306.f;
     float x=8.f;
-    float y=timeline_layout(w).timelineBodyY;
+    float y=timeline_layout(w).timelineBodyY+(w.timelineTriggersOpen?52.f:26.f);
     return {x,y,width,height,x+17.f,width-34.f,y+177.f,x+17.f,width-34.f};
 }
 static bool timeline_contains(const TimelineBox& b,float x,float y){
@@ -9356,6 +10642,7 @@ static Layer* timeline_layer(Window& w){
     return nullptr; // Panel bleibt offen: naechstes Medium anklicken.
 }
 static double timeline_duration(const Layer& l){
+    if(tl_live(l))return tl_live_duration(l);
     if(l.currentDur>0.1 && std::isfinite(l.currentDur))return l.currentDur;
     if(l.media && l.media->cachedDur>.1 && std::isfinite(l.media->cachedDur))return l.media->cachedDur;
     return std::max(10.0,l.playtimeMax>0.1?l.playtimeMax:10.0);
@@ -9438,6 +10725,28 @@ static void timeline_apply_drag(Window& w,float mx,float my){
         return;
     }
     const double duration=timeline_duration(*l);
+    if(tl_live(*l)){
+        const double sec=duration*std::clamp((mx-b.tx)/b.tw,0.f,1.f);
+        if(w.timelineDrag==10){
+            w.timelineScrubTime=std::min(sec,std::max(0.,duration-.001));
+            tl_live_seek(*l,w.timelineScrubTime);return;
+        }
+        if(w.timelineDrag==11){
+            tl_live_set_duration(*l,pm_tl::slider_seconds((mx-b.px)/b.pw));return;
+        }
+        if(timed_visual_source(*l)){
+            if(w.timelineDrag==3)l->fadeIn=sec;
+            else if(w.timelineDrag==4)l->fadeOut=duration-sec;
+            else if(w.timelineDrag==8)l->blurStart=sec;
+            else if(w.timelineDrag==9)l->blurEnd=duration-sec;
+            if(w.timelineDrag==8||w.timelineDrag==9)l->blurStrength=(l->blurStart>.001||l->blurEnd>.001)?1.:0.;
+            for(Window* owner:g_windows)for(Layer* other:owner->layers)if(other!=l&&other->sourceGroup==l->sourceGroup){
+                other->fadeIn=l->fadeIn;other->fadeOut=l->fadeOut;
+                other->blurStart=l->blurStart;other->blurEnd=l->blurEnd;other->blurStrength=l->blurStrength;
+            }
+        }
+        return;
+    }
     if(w.timelineDrag==10){
         w.timelineScrubTime=duration*std::clamp((mx-b.tx)/b.tw,0.f,1.f);
         const double a=std::clamp(l->playtimeStart,0.0,std::max(0.0,duration-.1));
@@ -9472,11 +10781,16 @@ static void timeline_apply_drag(Window& w,float mx,float my){
             l->blurEnd=std::clamp(end-seconds,0.0,end-l->playtimeStart);
         // Blur wird ausschliesslich durch die Zeitgriffe dosiert.
         l->blurStrength=(l->blurStart>.001 || l->blurEnd>.001)?1.0:0.0;
-    }else if(w.timelineDrag>=5 && w.timelineDrag<=7){
-        const double seconds=120.*std::clamp((mx-b.px)/b.pw,0.f,1.f);
-        if(w.timelineDrag==5){l->loopPauseMin=seconds;l->loopPauseMax=seconds;}
-        else if(w.timelineDrag==6){l->loopPauseMin=std::min(seconds,l->loopPauseMax);}
-        else if(w.timelineDrag==7){l->loopPauseMax=std::max(seconds,l->loopPauseMin);}
+    }else if(w.timelineDrag==6 || w.timelineDrag==7 || (w.timelineDrag>=12 && w.timelineDrag<=15)){
+        const bool before=w.timelineDrag==12 || w.timelineDrag==13 || w.timelineDrag==15;
+        const double seconds=std::round((before?5.:120.)*std::clamp((mx-b.px)/b.pw,0.f,1.f)*10.)/10.;
+        double lo=before?l->triggerDelayMin:l->loopPauseMin,hi=before?l->triggerDelayMax:l->loopPauseMax;
+        if(w.timelineDrag>=14){
+            if(seconds==lo)return;
+            w.timelineDrag=(before && w.timelineDrag==15?12:6)+(seconds<lo?0:1);
+        }
+        if(w.timelineDrag==6 || w.timelineDrag==12)lo=std::min(seconds,hi);else hi=std::max(seconds,lo);
+        layer_set_wait_range(*l,before,lo,hi);
     }
 }
 static bool timeline_mouse_down(Window& w,float mx,float my){
@@ -9488,6 +10802,50 @@ static bool timeline_mouse_down(Window& w,float mx,float my){
     Layer* l=timeline_layer(w);
     if(!l)return true; // leere Zeitleiste bleibt bedienbar/schliessbar
     const double duration=timeline_duration(*l);
+    if(tl_live(*l)){
+        auto& clock=g_tlTracks[l->sourceGroup].live;
+        if(my>=b.y+32.f&&my<b.y+103.f&&mx>=b.tx-8&&mx<=b.tx+b.tw+8){
+            if(timed_visual_source(*l)&&my>=b.y+44&&my<b.y+58){
+                const float fi=b.tx+float(std::clamp(l->fadeIn/duration,0.,1.))*b.tw;
+                const float fo=b.tx+float(1.-std::clamp(l->fadeOut/duration,0.,1.))*b.tw;
+                w.timelineDrag=std::abs(mx-fi)<std::abs(mx-fo)?3:4;
+            }else if(g_editMode)w.timelineDrag=10;
+            if(w.timelineDrag>=0){SDL_CaptureMouse(SDL_TRUE);timeline_apply_drag(w,mx,my);}
+            return true;
+        }
+        if(timed_visual_source(*l)&&my>=b.y+103&&my<=b.y+120){
+            const float bi=b.tx+float(std::clamp(l->blurStart/duration,0.,1.))*b.tw;
+            const float bo=b.tx+float(1.-std::clamp(l->blurEnd/duration,0.,1.))*b.tw;
+            w.timelineDrag=std::abs(mx-bi)<std::abs(mx-bo)?8:9;
+            SDL_CaptureMouse(SDL_TRUE);timeline_apply_drag(w,mx,my);return true;
+        }
+        if(my>=b.y+140&&my<=b.y+172){
+            const double step=(SDL_GetModState()&KMOD_SHIFT)?.1:1.;
+            if(mx>=b.x+16&&mx<=b.x+70)tl_live_set_duration(*l,std::max(.1,duration-step));
+            else if(mx>=b.x+b.w-70&&mx<=b.x+b.w-16)tl_live_set_duration(*l,duration+step);
+            save_state(g_statePath,true);return true;
+        }
+        if(my>=b.py-7&&my<=b.py+37&&mx>=b.px-8&&mx<=b.px+b.pw+8){
+            w.timelineDrag=11;SDL_CaptureMouse(SDL_TRUE);timeline_apply_drag(w,mx,my);return true;
+        }
+        if(my>=b.y+264&&my<=b.y+296&&mx>=b.x+16&&mx<=b.x+b.w-16){
+            if(l->pipeline||(l->isShader&&l->shaderModule))layer_toggle_pause(*l);
+            save_state(g_statePath,true);return true;
+        }
+        if(my>=b.y+226&&my<=b.y+258){
+            constexpr float gap=8;
+            const float cw=(b.w-32.f-2*gap)/3;
+            for(int i=0;i<3;++i){
+                const float x=b.x+16.f+i*(cw+gap);
+                if(mx<x||mx>x+cw)continue;
+                if(i==0){clock.restart(SDL_GetTicks());}
+                else if(i==1){clock.paused=!clock.paused;clock.wasRunning=false;}
+                else{l->visible=!l->visible;l->explicitlyHidden=!l->visible;}
+                save_state(g_statePath,true);break;
+            }
+        }
+        return true;
+    }
     const float start=b.tx+float(l->playtimeStart/duration)*b.tw;
     const double endSec=l->playtimeMax>0?l->playtimeMax:duration;
     const float end=b.tx+float(endSec/duration)*b.tw;
@@ -9525,14 +10883,15 @@ static bool timeline_mouse_down(Window& w,float mx,float my){
         SDL_CaptureMouse(SDL_TRUE);timeline_apply_drag(w,mx,my);
         return true;
     }
-    if(my>=b.y+140.f && my<=b.y+172.f){
-        const float cell=b.w/3.f;
-        const int chosen=std::clamp(int((mx-b.x)/cell),0,2);
-        l->loopPauseMode=chosen;
-        if(chosen==1 && l->loopPauseMin<=0.01)l->loopPauseMin=5.0;
-        if(chosen==2 && l->loopPauseMax<=l->loopPauseMin){l->loopPauseMin=3.0;l->loopPauseMax=10.0;}
-        save_state(g_statePath,true);
-        return true;
+    if(my>=b.y+133.f && my<b.y+220.f){
+        const bool before=my>=b.y+176.f;
+        const double limit=before?5.:120.;
+        const float xMin=b.px+float((before?l->triggerDelayMin:l->loopPauseMin)/limit)*b.pw;
+        const float xMax=b.px+float((before?l->triggerDelayMax:l->loopPauseMax)/limit)*b.pw;
+        const bool minGrip=xMin==xMax?mx<xMin:std::abs(mx-xMin)<std::abs(mx-xMax);
+        const bool overlap=std::abs(xMax-xMin)<.01f && std::abs(mx-xMin)<8.f;
+        w.timelineDrag=overlap?(before?15:14):(before?12:6)+(minGrip?0:1);
+        SDL_CaptureMouse(SDL_TRUE);if(!overlap)timeline_apply_drag(w,mx,my);return true;
     }
     // PLAY wird nicht mehr als Untermenue gezeigt: seine Schalter sitzen
     // nebeneinander in der Zeitleiste und steuern die Original-Layerfelder.
@@ -9563,23 +10922,18 @@ static bool timeline_mouse_down(Window& w,float mx,float my){
         }
         return true;
     }
-    if(my>=b.py-7 && my<=b.py+37 && l->loopPauseMode!=0){
-        if(l->loopPauseMode==1)w.timelineDrag=5;
-        else{
-            float xMin=b.px+float(l->loopPauseMin/120.)*b.pw;
-            float xMax=b.px+float(l->loopPauseMax/120.)*b.pw;
-            w.timelineDrag=(std::abs(mx-xMin)<std::abs(mx-xMax))?6:7;
-        }
-        SDL_CaptureMouse(SDL_TRUE);
-        timeline_apply_drag(w,mx,my);
-        return true;
-    }
     return true; // block mapping changes through the panel
 }
 // Prototypen fuer Funktionen, deren Definitionen im grossen Werkzeugfenster folgen.
 static void tool_drag_update(Window& tool,float x);
 static void influences_changed();
 static bool timeline_mouse_motion(Window& w,float mx,float my){
+    if(w.toolResizeActive){
+        w.toolManualHeight=true;
+        timeline_request_size(w,w.toolResizeW+int(std::lround(mx-w.toolResizeX)),
+                               w.toolResizeH+int(std::lround(my-w.toolResizeY)));
+        timeline_resize_to_sections(w);return true;
+    }
     if(w.timelineTitleDragging){
         int gx=0,gy=0;SDL_GetGlobalMouseState(&gx,&gy);
         SDL_SetWindowPosition(w.sdl,w.timelineTitleWindowX+gx-w.timelineTitlePointerX,
@@ -9607,12 +10961,15 @@ static bool timeline_mouse_up(Window& w){
     if(w.timelineDrag<0)return false;
     int drag=w.timelineDrag;w.timelineDrag=-1;
     if(drag==10){
-        if(Layer* l=timeline_layer(w))pm_timeline_seek(*l,w.timelineScrubTime);
+        if(Layer* l=timeline_layer(w)){
+            if(tl_live(*l))tl_live_seek(*l,w.timelineScrubTime);
+            else pm_timeline_seek(*l,w.timelineScrubTime);
+        }
         return true;
     }
     if(drag>0){
         if(Layer* l=timeline_layer(w)){
-            if(!timed_visual_source(*l) && l->pipeline && !l->loopPauseWaiting)
+            if(drag!=6 && drag!=7 && !(drag>=12&&drag<=15) && !tl_live(*l) && l->pipeline && !l->loopPauseWaiting)
                 layer_restart_segment(*l);
         }
         save_state(g_statePath,true);
@@ -9734,14 +11091,14 @@ static std::string timeline_short_label(std::string value,float maxWidth,float s
 // available for spatial work, while this window accesses the very same values.
 // No browser, CSS or extra SDL windows are required.
 enum ToolControlKind { TC_GROUP, TC_BUTTON, TC_SLIDER, TC_ESP, TC_MODULE, TC_TEXT,
-                       TC_TOGGLE, TC_MODULE_TOGGLE, TC_PHYS_RES, TC_ADVICE };
+                       TC_TOGGLE, TC_MODULE_TOGGLE, TC_PHYS_RES, TC_ADVICE, TC_DEPTH_TOGGLE, TC_DEPTH_BUTTON, TC_DEPTH_RANGE, TC_DEPTH_SLIDER };
 enum ToolGroupId { TG_ADD, TG_ADJUST, TG_FX, TG_LUMA, TG_TRIGGER, TG_MIC, TG_ESP,
                    TG_MODULE, TG_BLOB, TG_SESSION, TG_GENERAL, TG_UPDATE,
                    TG_CONVERT, TG_PLUGINS, TG_DISPLAYS, TG_HELP,
                    TG_MASK_PAINT, TG_START_EDIT, TG_ID_EDIT, TG_PROJECTION,
                    TG_PLUGIN_0, TG_PLUGIN_1, TG_PLUGIN_2, TG_PLUGIN_3,
                    TG_PLUGIN_4, TG_PLUGIN_5, TG_PLUGIN_6, TG_PLUGIN_7,
-                   TG_COUNT };
+                   TG_REMOTE, TG_MESH, TG_COUNT };
 struct ToolControl {
     ToolControlKind kind=TC_BUTTON;
     float x=8.f,y=0.f,w=0.f,h=30.f;
@@ -9790,6 +11147,79 @@ static void tool_sync_tab(Window& w){
     }
     w.toolTabTarget=layer;
 }
+static void pm_depth_set(Layer& selected,PMDepthSettings settings){
+    settings=depth::clean(settings);
+    for(Window* w:g_windows)for(Layer* l:w->layers){
+        if(l==&selected || (selected.sourceGroup && l->sourceGroup==selected.sourceGroup)){
+            l->depthFx=settings;
+            if(!settings.enabled)l->depthRunner.reset();
+        }
+    }
+}
+static void pm_depth_set_quality(Layer& selected,int quality,float smoothing){
+    for(Window* w:g_windows)for(Layer* l:w->layers){
+        if(l==&selected || (selected.sourceGroup && l->sourceGroup==selected.sourceGroup)){
+            l->depthQuality=std::clamp(quality,0,3);
+            l->depthSmoothing=depth::bounded(smoothing,0,1,.35f);
+        }
+    }
+}
+static bool pm_depth_offer_setup(Window& w){
+    auto& job=pm_depth_host::setup();
+    if(job.running())return true;
+    const std::string cmd=pm_depth_host::setup_command();
+    std::string message="Die optionale Tiefen-KI wird lokal eingerichtet. Einmalig Internet nötig.\n"
+        "Keine Administratorrechte; Modell und Python-Umgebung bleiben im MOPPER-Datenordner.\n\n"
+        "Alternativ im Terminal:\n"+cmd;
+    if(job.result==1)message+="\n\nLetzter Versuch fehlgeschlagen. Log:\n"+job.log().string()+
+        "\nFalls python3-venv oder curl fehlt, bitte zuerst sudo apt install python3-venv curl ausführen.";
+    const SDL_MessageBoxButtonData buttons[]={
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"ABBRECHEN"},
+        {0,2,"BEFEHL KOPIEREN"},
+        {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT,1,"INSTALLIEREN"}
+    };
+    const SDL_MessageBoxData box={SDL_MESSAGEBOX_INFORMATION,w.sdl,"MOPPER · DEPTH KI",message.c_str(),3,buttons,nullptr};
+    int answer=0;SDL_ShowMessageBox(&box,&answer);
+    if(answer==2){SDL_SetClipboardText(cmd.c_str());return false;}
+    if(answer!=1)return false;
+    if(!job.start()){
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · KI",job.detail.c_str(),w.sdl);return false;
+    }
+    // No new AI worker is launched while its optional environment is being installed.
+    for(Window* owner:g_windows)for(Layer* l:owner->layers)if(l->depthFx.mode==1)l->depthRunner.reset();
+    return true;
+}
+static void pm_avahi_offer_setup(Window& w){
+    auto& job=pm_avahi::setup();
+    if(job.running())return;
+    if(pm_avahi::installed()){
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,"MOPPER · REMOTE",
+            "Avahi ist installiert. REMOTE aktivieren; die lokale Adresse wird auf dem Handy angeboten, sofern die Namensauflösung im Netzwerk funktioniert.",w.sdl);
+        return;
+    }
+    std::string message="Avahi ermöglicht lokale Netzwerkadressen (.local) auf PC und Raspberry Pi.\n"
+        "Einmalig Internet und Administratorrechte erforderlich.\n\n"
+        "Alternativ im Terminal:\n"+std::string(pm_avahi::command);
+    if(job.result==1&&!job.log.empty())message+="\n\nLetzter Versuch fehlgeschlagen oder abgebrochen. Log: "+job.log;
+    if(!pm_avahi::can_install())message+="\n\nGrafische Paketinstallation nicht verfügbar. Bitte den Befehl kopieren.";
+    const SDL_MessageBoxButtonData buttons[]={
+        {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,0,"ABBRECHEN"},
+        {0,2,"BEFEHL KOPIEREN"},
+        {0,1,"INSTALLIEREN"}};
+    const SDL_MessageBoxData box={SDL_MESSAGEBOX_INFORMATION,w.sdl,"MOPPER · NETZWERKERKENNUNG",message.c_str(),pm_avahi::can_install()?3:2,buttons,nullptr};
+    int answer=0;
+    if(SDL_ShowMessageBox(&box,&answer)!=0)return;
+    if(answer==2){SDL_SetClipboardText(pm_avahi::command);return;}
+    if(answer!=1)return;
+    // Do not cover the system authentication dialog with the pinned tool.
+#if SDL_VERSION_ATLEAST(2,0,16)
+    SDL_SetWindowAlwaysOnTop(w.sdl,SDL_FALSE);
+#endif
+    if(!job.start()){
+        timeline_set_pinned(w,w.timelinePinned);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · REMOTE","Installation konnte nicht gestartet werden. Bitte den Terminalbefehl verwenden.",w.sdl);
+    }
+}
 static std::vector<ToolControl> tool_controls(const Window& w){
     std::vector<ToolControl> rows;
     const float W=std::max(330.f,float(w.width)-16.f);
@@ -9822,7 +11252,7 @@ static std::vector<ToolControl> tool_controls(const Window& w){
         if(v==w.timelineTarget)l=v;
     const bool hasLayer=l!=nullptr;
     if(w.toolTab==0){
-        if(hasLayer && pm_ip_camera::is_source(l->source))button("IP-ADRESSE ÄNDERN",PA_EDIT_IP_CAMERA,0,1);
+        if(hasLayer && l->sourceGroup==g_replacementStatusGroup && !g_replacementStatus.empty())textRow(g_replacementStatus.c_str());
         if(heading(TG_ADD,"QUELLEN HINZUFÜGEN")){
             // Gleicher Dateidialog fuer Bilder UND Videos, kein doppelter Menuepunkt.
             button("+ BILD / VIDEO",PA_NEW_VIDEO,0);
@@ -9844,6 +11274,8 @@ static std::vector<ToolControl> tool_controls(const Window& w){
         if(heading(TG_ADJUST,"BILDANPASSUNG")){
             if(hasLayer){
                 slider("HELLIGKEIT",SF_BRIGHTNESS,-1,1);
+                slider("LICHTER",SF_HIGHLIGHTS,0,3);
+                slider("KONTRAST",SF_CONTRAST,-1,1);
                 slider("SÄTTIGUNG",SF_SATURATION,-1,1);
             }else textRow("BITTE ZUERST EINE QUELLE WÄHLEN");
         }
@@ -9858,6 +11290,44 @@ static std::vector<ToolControl> tool_controls(const Window& w){
                 button("SCREEN",PA_BLEND_SCREEN,3,4);
                 if(pm_blob_fx_supported(*l) && !pm_blob_plugin_path().empty()){
                     toggle("BLOBTRACKER FX",PA_BLOB_FX_TOGGLE);
+                }
+                if(pm_depth_supported(*l) && pm_depth_host::available()){
+                    append(TC_DEPTH_TOGGLE,"DEPTH FX",-1,0,PA_HELP,SF_BRIGHTNESS,0,1,8.f,W,ui::ROW_BUTTON);y+=ui::STEP_BUTTON;
+                    if(l->depthFx.enabled){
+                        auto db=[&](const char* name,int id,int col,int n){
+                            const float cw=(W-6.f*(n-1))/n;
+                            append(TC_DEPTH_BUTTON,name,-1,id,PA_HELP,SF_BRIGHTNESS,0,1,8.f+col*(cw+6.f),cw,ui::ROW_BUTTON);
+                            if(col==n-1)y+=ui::STEP_BUTTON;
+                        };
+                        db("HELLIGKEIT",0,0,2);db("KI",1,1,2);
+                        if(pm_depth_host::extended()){
+                            db("PUNKTE",2,0,2);db("FLÄCHE",5,1,2);
+                            db("TIEFENBILD",3,0,2);db("FARBE",4,1,2);
+                            textRow("QUALITÄT");
+                            db("AUTO",10,0,4);db("480",11,1,4);db("720",12,2,4);db("1080",13,3,4);
+                        }else{
+                            db("PUNKTE",2,0,3);db("TIEFENBILD",3,1,3);db("FARBE",4,2,3);
+                        }
+                        auto& job=pm_depth_host::setup();
+                        if(job.running())textRow("KI-INSTALLATION LÄUFT ...");
+                        else if(!pm_depth_host::ai_installed() || job.result==1 ||
+                                (l->depthRunner && l->depthRunner->status.find("KI FEHLER")!=std::string::npos))
+                            db(job.result==1?"KI ERNEUT EINRICHTEN":"KI INSTALLIEREN",20,0,1);
+                        else if(job.result==0)textRow("KI INSTALLIERT");
+                        append(TC_DEPTH_RANGE,"TIEFENBEREICH",-1,0,PA_HELP,SF_BRIGHTNESS,0,1,8.f,W,ui::ROW_SLIDER);y+=ui::STEP_SLIDER;
+                        append(TC_DEPTH_TOGGLE,"TIEFE UMKEHREN",-1,1,PA_HELP,SF_BRIGHTNESS,0,1,8.f,W,ui::ROW_BUTTON);y+=ui::STEP_BUTTON;
+                        if(l->depthFx.view==0 || l->depthFx.view==3){
+                            for(int i=0;i<(l->depthFx.view==0?4:3);++i){
+                                const char* names[]={"TIEFE","DREHUNG Y","DREHUNG X","PUNKTGRÖSSE"};
+                                double lows[]={0,-80,-80,1},highs[]={2,80,80,5};
+                                append(TC_DEPTH_SLIDER,names[i],-1,i,PA_HELP,SF_BRIGHTNESS,lows[i],highs[i],8.f,W,ui::ROW_SLIDER);y+=ui::STEP_SLIDER;
+                            }
+                        }
+                        if(pm_depth_host::extended()){
+                            append(TC_DEPTH_SLIDER,"GLÄTTUNG",-1,4,PA_HELP,SF_BRIGHTNESS,0,1,8.f,W,ui::ROW_SLIDER);y+=ui::STEP_SLIDER;
+                        }
+                        if(!job.running())textRow(l->depthRunner?l->depthRunner->status.c_str():"DEPTH · WARTE AUF BILD");
+                    }
                 }
                 // Eigener Unterreiter: Luma-Einstellungen nur bei Bedarf sichtbar.
                 if(heading(TG_LUMA,"    LUMA KEY")){
@@ -10078,11 +11548,32 @@ static std::vector<ToolControl> tool_controls(const Window& w){
         if(heading(TG_SESSION,"SESSION / PROJEKT")){
             button("NEU",PA_SESSION_NEW,0);button("ÖFFNEN",PA_SESSION_OPEN,1);
             button("SPEICHERN",PA_SESSION_SAVE,0);button("SPEICHERN ALS",PA_SESSION_SAVE_AS,1);
+            button("PROJEKTORDNER",PA_PROJECT_FOLDER,0,1);
+            textRow(g_sessionManager.project_root.string().c_str());
         }
-        if(heading(TG_GENERAL,"SYSTEM / START")){
+        if(heading(TG_REMOTE,"REMOTE")){
             toggle("REMOTE FERNBEDIENUNG",PA_REMOTE_TOGGLE);
-            toggle("AUTOSTART",PA_AUTOSTART_TOGGLE);
-            button("HILFE",PA_HELP,0,1);
+            button(g_remote.enabled?"QR-CODE ANZEIGEN":"REMOTE STARTEN / QR-CODE",PA_REMOTE_QR,0,1);
+            button(pm_avahi::setup().label(),PA_AVAHI_SETUP,0,1);
+            if(g_remote.failed)textRow("REMOTE FEHLER · KONSOLE PRÜFEN");
+        }
+        if(heading(TG_MESH,"ESP-NOW / MOPPER")){
+            if(g_serialLegacy)textRow("LEGACY BRIDGE · KEINE INSTANZADRESSIERUNG");
+            else{
+                char route[96];snprintf(route,sizeof(route),"MOPPER %d · TX FN%d / RX FN%d",g_meshRouting.instance,pm_meshlink::tx_fn(g_meshRouting.instance),pm_meshlink::rx_fn(g_meshRouting.instance));
+                textRow(route);
+                button("INSTANZ -",PA_MESH_PREV,0);button("INSTANZ +",PA_MESH_NEXT,1);
+                toggle("GLOBAL FN0 EMPFANGEN",PA_MESH_GLOBAL);
+                toggle("MIC FN50–52 EMPFANGEN",PA_MESH_MIC);
+                toggle("EVENTS ANDERER MOPPER",PA_MESH_OTHERS);
+                button(g_meshRouting.default_target==pm_meshlink::target_global?"STANDARD TX: GLOBAL FN0":"STANDARD TX: EIGENES EVENT",PA_MESH_DEFAULT,0,1);
+                textRow("VIDEO RX: NUR TRIGGER-ID · ALLE FN");
+                textRow("RX-FILTER NUR FÜR ANDERE QUELLEN");
+                textRow("JE RECHNER EINE EINDEUTIGE INSTANZ");
+            }
+        }
+        if(heading(TG_GENERAL,"SYSTEMSTART / SHUTDOWN")){
+            toggle("MOPPER BEI ANMELDUNG STARTEN",PA_AUTOSTART_TOGGLE);
             slider("ABSCHALT-TIMER (MIN)",SF_SHUTDOWN_MINUTES,0,600);
             button("TIMER ÜBERNEHMEN",PA_SHUTDOWN_CONFIRM_YES,0);
             button("TIMER AUS",PA_SHUTDOWN_CANCEL,1);
@@ -10098,6 +11589,7 @@ static std::vector<ToolControl> tool_controls(const Window& w){
                     append(TC_ADVICE,item.detail,-1,item.warning?2:1,PA_HELP,SF_BRIGHTNESS,0,1,8.f,W,ui::ROW_TEXT);y+=ui::STEP_TEXT;
                 }
                 if(g_mediaAdvice.empty())textRow("KEINE AUFLOESUNGS-HINWEISE");
+                for(const auto& status:g_mediaStatus)textRow(status.c_str());
                 button("AUTO",PA_MEDIA_AUTO,0);button("480P",PA_MEDIA_480,1);
                 button("720P",PA_MEDIA_720,0);button("ORIGINAL",PA_MEDIA_ORIGINAL,1);
                 if(l && pm_media_local_video(*l))button("AUTO - GEWAEHLTE QUELLE",PA_MEDIA_SELECTED,0,1);
@@ -10108,6 +11600,11 @@ static std::vector<ToolControl> tool_controls(const Window& w){
             toggle("TESTBILD",PA_NEW_TESTBILD);
         }
         if(heading(TG_HELP,"SONSTIGES")){
+            toggle("TOUCHSCREEN (LANGDRUCK = RECHTSKLICK)",PA_TOUCH_TOGGLE);
+            const auto fpsLabel=std::string("FPS-LIMIT · ")+(g_hostFpsCap?std::to_string(g_hostFpsCap)+" FPS":"OFF");
+            textRow(fpsLabel.c_str());
+            button("AUTO",PA_FPS_AUTO,0,4);button("30",PA_FPS_30,1,4);
+            button("60",PA_FPS_60,2,4);button("OFF",PA_FPS_OFF,3,4);
             slider("RUN · LICHTPUNKT GRÖSSE",SF_CURSOR_SIZE,12,240);
             slider("EDIT · FADENKREUZ STRICHDICKE",SF_CROSSHAIR_WIDTH,1,12);
             textRow("RUN: MAUS BEWEGEN · RAD = LICHTPUNKT");
@@ -10119,7 +11616,7 @@ static std::vector<ToolControl> tool_controls(const Window& w){
     return rows;
 }
 static float tool_controls_height(const Window& w){
-    if(w.toolTab==pm_tool_tabs::FFT)return 340.f;
+    if(w.toolTab==pm_tool_tabs::FFT)return 420.f;
     const auto model=tool_controls(w);
     if(model.empty())return 0.f;
     const auto& last=model.back();return last.y+last.h+9.f;
@@ -10127,12 +11624,14 @@ static float tool_controls_height(const Window& w){
 static float tool_model_start(const Window& w){
     if(w.toolTab!=0)return 43.f-w.toolScroll;
     const auto ui=timeline_layout(w);
-    return ui.timelineBodyY+(w.timelineSectionOpen?306.f:0.f)+7.f;
+    return ui.timelineBodyY+(w.timelineSectionOpen?(306.f+(w.timelineTriggersOpen?52.f:26.f)):0.f)+7.f;
 }
 static bool tool_button_active(const Window& w,const ToolControl& e){
     Layer* l=nullptr;
     if(w.timelineTarget)for(Window* owner:g_windows)for(Layer* v:owner->layers)
         if(v==w.timelineTarget)l=v;
+    if(e.kind==TC_DEPTH_TOGGLE)return l && (e.id==0?l->depthFx.enabled:l->depthFx.invert);
+    if(e.kind==TC_DEPTH_BUTTON)return l && (e.id>=10 && e.id<=13?l->depthQuality==e.id-10:e.id<2?l->depthFx.mode==e.id:e.id<6?l->depthFx.view==e.id-2:false);
     if(auto* c=pm_blob_action(e.action))return l && pm_blob_active(*l) && c->toggle() && pm_blob_value(*l,*c)>=.5;
     if(e.kind==TC_ESP)return l && (l->espMask&(uint32_t(1)<<e.id));
     if(e.kind==TC_PHYS_RES && l && l->shaderModule){
@@ -10141,6 +11640,15 @@ static bool tool_button_active(const Window& w,const ToolControl& e){
         return !l->shaderModule->resolutionAuto &&
                l->shaderModule->width==rw && l->shaderModule->height==rh;
     }
+    if(e.action==PA_MESH_GLOBAL)return g_meshRouting.global;
+    if(e.action==PA_MESH_MIC)return g_meshRouting.mic;
+    if(e.action==PA_MESH_OTHERS)return g_meshRouting.other_events;
+    if(e.action==PA_TOUCH_TOGGLE)return g_touchEnabled;
+    if(e.action==PA_FPS_AUTO)return g_fpsMode==-1;
+    if(e.action==PA_FPS_30)return g_fpsMode==30;
+    if(e.action==PA_FPS_60)return g_fpsMode==60;
+    if(e.action==PA_FPS_OFF)return g_fpsMode==0;
+    if(e.action==PA_REMOTE_TOGGLE)return g_remote.enabled;
     if(e.action==PA_AUTOSTART_TOGGLE)return pm_autostart_enabled();
     if(e.action==PA_NEW_TESTBILD)return g_testPattern;
     if(e.action==PA_TOOL_PAINT_TOGGLE)return g_globalPaintMode;
@@ -10198,6 +11706,7 @@ static std::string tool_group_summary(Layer* l,int group){
     switch(group){
       case TG_ADJUST:
         if(!l)break;
+        if(std::abs(l->contrast)>.005){std::snprintf(buf,sizeof(buf),"KONTRAST %+.2f",l->contrast);add(buf);}
         if(std::abs(l->brightness)>.005){std::snprintf(buf,sizeof(buf),"HELL %+.2f",l->brightness);add(buf);}
         if(std::abs(l->saturation)>.005){std::snprintf(buf,sizeof(buf),"SÄTT %+.2f",l->saturation);add(buf);}
         break;
@@ -10209,6 +11718,7 @@ static std::string tool_group_summary(Layer* l,int group){
         if(l->lumaMode==1)add("LUMA SCHWARZ");else if(l->lumaMode==2)add("LUMA WEISS");
         if(l->maskInset>.001)add("MASKE");
         if(l->blobFxEnabled)add("BLOB FX");
+        if(l->depthFx.enabled)add("DEPTH FX");
         break;
       case TG_LUMA:
         if(!l)break;
@@ -10228,6 +11738,12 @@ static std::string tool_group_summary(Layer* l,int group){
             int count=0;for(int id=1;id<=30;id++)if(l->espMask&(uint32_t(1)<<id))++count;
             std::snprintf(buf,sizeof(buf),count==1?"%d ID":"%d IDs",count);add(buf);
         }
+        break;
+      case TG_MESH:
+        if(g_serialLegacy)add("LEGACY");else{std::snprintf(buf,sizeof(buf),"MOPPER %d",g_meshRouting.instance);add(buf);}
+        break;
+      case TG_REMOTE:
+        add(g_remote.enabled?"AN":g_remote.failed?"FEHLER":"AUS");
         break;
       case TG_GENERAL:
         if(pm_autostart_enabled())add("AUTOSTART");
@@ -10301,9 +11817,9 @@ static void tool_draw_extra(Window& w){
             const std::string meta=advice==2?std::to_string(g_mediaWarnings)+" WARNUNG":advice==1?"AUTO EMPFOHLEN":(e.group==TG_UPDATE)?std::string("v")+pm_running_version():summary;
             ui_section_header(e.x+(sub?6.f:0.f),y,e.w-(sub?12.f:0.f),e.h,
                               e.label.c_str(),expanded,sub,meta.c_str(),!summary.empty(),advice);
-        }else if(e.kind==TC_BUTTON || e.kind==TC_ESP || e.kind==TC_PHYS_RES){
+        }else if(e.kind==TC_BUTTON || e.kind==TC_ESP || e.kind==TC_PHYS_RES || e.kind==TC_DEPTH_BUTTON){
             draw_timeline_button(e.x,y,e.w,e.h,e.label.c_str(),tool_button_active(w,e),true);
-        }else if(e.kind==TC_TOGGLE || e.kind==TC_MODULE_TOGGLE){
+        }else if(e.kind==TC_TOGGLE || e.kind==TC_MODULE_TOGGLE || e.kind==TC_DEPTH_TOGGLE){
             bool on=tool_button_active(w,e);
             if(e.kind==TC_MODULE_TOGGLE && l && l->shaderModule && e.id>=0 &&
                e.id<int(l->shaderModule->controls.size()))
@@ -10321,6 +11837,23 @@ static void tool_draw_extra(Window& w){
         }else if(e.kind==TC_TEXT || e.kind==TC_ADVICE){
             const std::string fitted=timeline_short_label(e.label,e.w-8.f,.82f);
             ui_text(e.x+4.f,ui_text_y(y,e.h,.82f),.82f,e.kind==TC_ADVICE?(e.id==2?ui::DANGER:ui::ACCENT):ui::TEXT_MUTE,fitted.c_str(),1.1f);
+        }else if((e.kind==TC_DEPTH_RANGE || e.kind==TC_DEPTH_SLIDER) && l){
+            const auto d=l->depthFx;const float tx=e.x+TOOL_SLIDER_INSET,tw=e.w-2*TOOL_SLIDER_INSET,ty=y+24.f;
+            const bool range=e.kind==TC_DEPTH_RANGE;
+            const float values[]={d.depth,d.yaw,d.pitch,d.radius,l->depthSmoothing};
+            const float v=range?d.low:values[e.id];
+            const float low=std::clamp(float((v-e.lo)/(e.hi-e.lo)),0.f,1.f),high=range?d.high:low;
+            char caption[64];if(range)std::snprintf(caption,sizeof(caption),"%.0f – %.0f%%",100*low,100*high);
+            else std::snprintf(caption,sizeof(caption),"%.1f",v);
+            ui_text(e.x+4,y+3,.95f,ui::TEXT_DIM,e.label.c_str(),.4f);
+            ui_text(tx+tw-ui_text_width(.85f,caption),y+3,.85f,ui::TEXT,caption);
+            ui::rrect(tx,ty,tw,4.f,2.f,ui::LINE);
+            float from=range?low:0.f;
+            if(high>from)ui::rrect(tx+from*tw,ty,(high-from)*tw,4.f,2.f,ui::ACCENT_MID);
+            for(int handle=0;handle<(range?2:1);++handle){
+                float pos=tx+(handle==0?low:high)*tw;
+                ui::circle(pos,ty+2.f,6.8f,ui::BG);ui::circle(pos,ty+2.f,5.f,ui::WHITE);
+            }
         }else if(e.kind==TC_SLIDER || e.kind==TC_MODULE){
             double value=e.lo;
             const ModuleControl* control=nullptr;
@@ -10435,7 +11968,7 @@ static void tool_draw_extra(Window& w){
     // Leiste fuer die vertikal scrollbar gewordene native Bedienoberflaeche.
     const auto doc=43.f+(w.toolTab==0?
         35.f+(w.timelineSourcesOpen ? std::min(6,std::max(1,int(timeline_sources().size())))*33.f+8.f:0.f)+
-        35.f+(w.timelineSectionOpen?306.f:0.f)+7.f : 0.f)+tool_controls_height(w)+9.f;
+        35.f+(w.timelineSectionOpen?(306.f+(w.timelineTriggersOpen?52.f:26.f)):0.f)+7.f : 0.f)+tool_controls_height(w)+9.f;
     if(doc>float(w.height)+1.f){
         const float track=std::max(1.f,float(w.height)-50.f);
         const float size=std::max(28.f,track*track/doc);
@@ -10450,6 +11983,23 @@ static void tool_drag_update(Window& tool,float x){
     const auto model=tool_controls(tool);
     if(tool.toolDragging>=int(model.size()))return;
     const auto& row=model[tool.toolDragging];
+    if(row.kind==TC_DEPTH_RANGE || row.kind==TC_DEPTH_SLIDER){
+        if(Layer* l=timeline_layer(tool)){
+            auto d=l->depthFx;
+            const float t=std::clamp((x-row.x-TOOL_SLIDER_INSET)/(row.w-2*TOOL_SLIDER_INSET),0.f,1.f);
+            if(row.kind==TC_DEPTH_RANGE){
+                const float v=std::round(t*100.f)/100.f;
+                if(tool.toolLfoHandle==0)d.low=std::min(v,d.high);else d.high=std::max(v,d.low);
+            }else{
+                float v=float(row.lo+t*(row.hi-row.lo));
+                if(row.id==0)d.depth=std::round(v*100)/100;else if(row.id==1)d.yaw=std::round(v);
+                else if(row.id==2)d.pitch=std::round(v);else if(row.id==3)d.radius=std::round(v);
+                else {pm_depth_set_quality(*l,l->depthQuality,std::round(v*100)/100);return;}
+            }
+            pm_depth_set(*l,d);
+        }
+        return;
+    }
     if(row.kind!=TC_SLIDER && row.kind!=TC_MODULE)return;
     const bool module=(row.kind==TC_MODULE);
     Layer* selected=module?timeline_layer(tool):nullptr;
@@ -10517,6 +12067,34 @@ static bool tool_extra_mouse_down(Window& w,float mx,float my){
             w.toolGroups ^= uint32_t(1)<<e.group;
             // Offen/Zu werden auch nach Tab-Wechsel beibehalten.
             timeline_resize_to_sections(w);return true;
+        }
+        if(e.kind==TC_DEPTH_TOGGLE || e.kind==TC_DEPTH_BUTTON){
+            if(Layer* l=timeline_layer(w)){
+                auto d=l->depthFx;
+                if(e.kind==TC_DEPTH_BUTTON && e.id==20){pm_depth_offer_setup(w);return true;}
+                if(e.kind==TC_DEPTH_BUTTON && e.id>=10){
+                    pm_depth_set_quality(*l,e.id-10,l->depthSmoothing);save_state(g_statePath,true);return true;
+                }
+                if(e.kind==TC_DEPTH_TOGGLE){if(e.id==0)d.enabled=!d.enabled;else d.invert=!d.invert;}
+                else if(e.id<2){
+                    if(e.id==1 && !pm_depth_host::ai_installed() && !pm_depth_host::setup().running() && !pm_depth_offer_setup(w))
+                        return true;
+                    d.mode=e.id;
+                }else d.view=e.id-2;
+                pm_depth_set(*l,d);save_state(g_statePath,true);timeline_resize_to_sections(w);
+            }
+            return true;
+        }
+        if(e.kind==TC_DEPTH_RANGE || e.kind==TC_DEPTH_SLIDER){
+            if(Layer* l=timeline_layer(w)){
+                if(e.kind==TC_DEPTH_RANGE){
+                    float t=std::clamp((mx-e.x-TOOL_SLIDER_INSET)/(e.w-2*TOOL_SLIDER_INSET),0.f,1.f);
+                    auto d=l->depthFx;
+                    w.toolLfoHandle=d.low==d.high?(t<d.low?0:1):(std::abs(t-d.low)<=std::abs(t-d.high)?0:1);
+                }
+                w.toolDragging=int(index);SDL_CaptureMouse(SDL_TRUE);tool_drag_update(w,mx);
+            }
+            return true;
         }
         if(e.kind==TC_SLIDER || e.kind==TC_MODULE){
             if(e.kind==TC_MODULE){
@@ -10598,6 +12176,7 @@ static bool tool_extra_mouse_down(Window& w,float mx,float my){
             }
             return true;
         }
+        if(e.action==PA_AVAHI_SETUP){pm_avahi_offer_setup(w);return true;}
         if(e.kind==TC_BUTTON || e.kind==TC_TOGGLE){tool_dispatch(w,e.action);return true;}
         return true;
     }
@@ -10632,7 +12211,7 @@ static std::string timeline_source_status(const Layer& l){
         char tmp[40];std::snprintf(tmp,sizeof(tmp),"PAUSE: %.1f S",l.loopPauseMin);
         return tmp;
     }
-    if(l.loopPauseMode==2)return "PAUSE: ZUFALL";
+    if(l.loopPauseMax>0)return "PAUSE";
     if(l.paused)return "PAUSIERT";
     if(!l.visible)return "INAKTIV"; // Laufzeit (kein explizites HIDE)
     return "LOOP";
@@ -10647,12 +12226,35 @@ static ui::Col timeline_status_color(const Layer& l,const std::string& status){
 }
 // Global FFT tool: one analyzer shared by all projectors and layers.
 struct FFTBox {float x,y,w,h;};
-static FFTBox fft_box(const Window& w){return {25.f,90.f,float(w.width)-50.f,std::max(60.f,float(w.height)-200.f)};}
+static FFTBox fft_box(const Window& w){return {25.f,90.f,float(w.width)-50.f,std::max(60.f,float(w.height)-264.f)};}
 static float fft_x(const FFTBox& b,float hz){return b.x+b.w*std::log(std::clamp(hz,20.f,20000.f)/20.f)/std::log(1000.f);}
 static float fft_hz(const FFTBox& b,float x){return 20.f*std::pow(1000.f,std::clamp((x-b.x)/b.w,0.f,1.f));}
 static float fft_y(const FFTBox& b,float level){return b.y+b.h*(1.f-level);}
 static bool fft_trash(const Window& w,float x,float y){return std::abs(x-w.width*.5f)<27.f && y>=48.f && y<=83.f;}
 static bool fft_has_selection(){return g_fftSelected>=0 && g_fftSelected<int(g_fftMarkers.size());}
+// One shared compact target picker: standard, own event, global, MOPPER 1..10.
+static std::string mesh_target_caption(int target){
+    if(g_serialLegacy)return "LEGACY";
+    if(target==-1)return "STD FN"+std::to_string(g_meshRouting.send_fn())+" v";
+    return pm_meshlink::target_label(target)+" v";
+}
+static float mesh_target_y(const Window& w,float preferred){
+    return std::clamp(preferred,43.f,std::max(43.f,float(w.height)-128.f));
+}
+static void mesh_target_draw(float y,int selected){
+    ui::rrect(10,y,386,122,5,ui::SURFACE_TOP);
+    for(int i=0;i<13;++i){
+        const int target=i-1;
+        const auto label=pm_meshlink::target_label(target);
+        draw_timeline_button(14+(i%3)*126,y+3+(i/3)*23,122,22,label.c_str(),target==selected,true);
+    }
+}
+static int mesh_target_hit(float x,float y,float top){
+    if(x<14||x>=392||y<top+3||y>=top+118)return -2;
+    const int i=int((y-top-3)/23)*3+int((x-14)/126);
+    if(i>=13||int(x-14)%126>=122)return -2;
+    return i-1;
+}
 static void fft_draw(Window& w){
  const auto b=fft_box(w);const float c=w.width*.5f, bottom=b.y+b.h;
  draw_timeline_button(12,51,99,27,g_fftEnabled?"MIC FFT AN":"MIC FFT AUS",g_fftEnabled,true);
@@ -10673,21 +12275,152 @@ static void fft_draw(Window& w){
  const float row=bottom+25;
  if(fft_has_selection()){auto& m=g_fftMarkers[g_fftSelected];char t[100],id[32];snprintf(id,sizeof(id),"ID %02d v",m.id);draw_timeline_button(12,row,82,26,id,g_fftDropdown,true);snprintf(t,sizeof(t),"%.0f Hz   BW %.0f Hz   %.0f dB",m.hz,m.width,m.threshold*80-80);ui_text(104,row+7,.85f,ui::TEXT,t);
  draw_timeline_button(12,row+33,82,25,m.active?"AKTIV":"AUS",m.active,true);draw_timeline_button(102,row+33,34,25,"-",false,true);draw_timeline_button(202,row+33,34,25,"+",false,true);snprintf(t,sizeof(t),"%d ms",m.cooldown);ui_text(144,row+40,.8f,ui::TEXT,t);draw_timeline_button(250,row+33,70,25,"TEST",false,true);
+ draw_timeline_button(12,row+64,86,25,"LOKAL",m.local,true);draw_timeline_button(106,row+64,99,25,"ESP-NOW",m.radio,true);
+ draw_timeline_button(215,row+64,177,25,mesh_target_caption(m.target).c_str(),g_fftTargetDropdown,!g_serialLegacy);
  if(g_fftDropdown){const float top=row-122;ui::rrect(10,top,184,122,5,ui::SURFACE_TOP);for(int i=0;i<30;++i){float xx=14+(i%5)*35,yy=top+3+(i/5)*19;char n[8];snprintf(n,sizeof(n),"%02d",i+1);draw_timeline_button(xx,yy,32,18,n,m.id==i+1,true);}}}
  else ui_text(12,row+7,.85f,ui::TEXT_DIM,"DOPPELKLICK: MARKER");
- ui_text(12,row+66,.72f,ui::TEXT_MUTE,"20 Hz - 20 kHz  /  ID 1-30  /  -80..0 dBFS");
+ char manual[24];snprintf(manual,sizeof(manual),"ID %02d v",g_manualId);
+ draw_timeline_button(12,row+96,82,25,manual,g_manualDropdown,true);
+ draw_timeline_button(102,row+96,72,25,"SENDEN",false,g_bridgeReady.load());
+ draw_timeline_button(180,row+96,156,25,mesh_target_caption(g_manualTarget).c_str(),g_manualTargetDropdown,!g_serialLegacy);
+ ui_text(343,row+103,.75f,g_bridgeReady?ui::ACCENT:ui::TEXT_MUTE,g_bridgeReady?(g_serialLegacy?"D1 OK":"USB OK"):"OFFLINE");
+ if(g_manualDropdown){float top=row-28;ui::rrect(10,top,184,122,5,ui::SURFACE_TOP);for(int i=0;i<30;++i){char n[8];snprintf(n,sizeof(n),"%02d",i+1);draw_timeline_button(14+(i%5)*35,top+3+(i/5)*19,32,18,n,g_manualId==i+1,true);}}
+ if(g_fftTargetDropdown&&fft_has_selection())mesh_target_draw(mesh_target_y(w,row-62),g_fftMarkers[g_fftSelected].target);
+ if(g_manualTargetDropdown)mesh_target_draw(mesh_target_y(w,row-30),g_manualTarget);
+
 }
 static bool fft_down(Window& w,float x,float y,int clicks){
  const auto b=fft_box(w);const float row=b.y+b.h+25;
+ if(g_manualDropdown){g_manualDropdown=false;float top=row-28;if(x>=14&&x<189&&y>=top+3&&y<top+117)g_manualId=1+int((x-14)/35)+5*int((y-top-3)/19);return true;}
+ if(g_manualTargetDropdown||g_fftTargetDropdown){
+    const bool manual=g_manualTargetDropdown;
+    g_manualTargetDropdown=g_fftTargetDropdown=false;
+    const int target=mesh_target_hit(x,y,mesh_target_y(w,manual?row-30:row-62));
+    if(pm_meshlink::valid_target(target)){
+        if(manual)g_manualTarget=target;
+        else if(fft_has_selection()){g_fftMarkers[g_fftSelected].target=target;save_state(g_statePath,true);}
+    }
+    return true;
+ }
+ if(y>=row+96&&y<row+121){if(x>=12&&x<94){g_manualDropdown=true;return true;}if(x>=102&&x<174){esp_send_id(g_manualId,g_manualTarget);return true;}if(x>=180&&x<336&&!g_serialLegacy){g_manualTargetDropdown=true;g_fftDropdown=false;return true;}}
+ if(fft_has_selection()&&y>=row+64&&y<row+89){auto& m=g_fftMarkers[g_fftSelected];if(x>=12&&x<98)m.local=!m.local;else if(x>=106&&x<205)m.radio=!m.radio;else if(x>=215&&x<392&&!g_serialLegacy){g_fftTargetDropdown=true;g_fftDropdown=false;return true;}save_state(g_statePath,true);return true;}
  if(g_fftDropdown){g_fftDropdown=false;const float top=row-122;if(fft_has_selection()&&x>=14&&x<189&&y>=top+3&&y<top+117){int id=1+int((x-14)/35)+5*int((y-top-3)/19);if(id<=30){g_fftMarkers[g_fftSelected].id=id;save_state(g_statePath,true);}return true;}return true;}
  if(y>=51&&y<=78&&x>=12&&x<=111){g_fftEnabled=!g_fftEnabled;g_fft.reset();g_fftEvents.clear();for(auto& m:g_fftMarkers){m.above=false;m.fired=false;}if(g_fftEnabled){if(!mic_start())g_fftEnabled=false;}else if(!g_micTrigger&&!g_remoteMicPreview)mic_stop();save_state(g_statePath,true);return true;}
- if(fft_has_selection()){auto& m=g_fftMarkers[g_fftSelected];if(y>=row&&y<row+26&&x<94){g_fftDropdown=true;return true;}if(y>=row+33&&y<row+58){if(x<94)m.active=!m.active;else if(x>=102&&x<136)m.cooldown=std::max(100,m.cooldown-100);else if(x>=202&&x<236)m.cooldown=std::min(5000,m.cooldown+100);else if(x>=250&&x<320){g_fftEvents.push_back(m.id);m.last=SDL_GetTicks();m.fired=true;}save_state(g_statePath,true);return true;}}
+ if(fft_has_selection()){auto& m=g_fftMarkers[g_fftSelected];if(y>=row&&y<row+26&&x<94){g_fftDropdown=true;return true;}if(y>=row+33&&y<row+58){if(x<94)m.active=!m.active;else if(x>=102&&x<136)m.cooldown=std::max(100,m.cooldown-100);else if(x>=202&&x<236)m.cooldown=std::min(5000,m.cooldown+100);else if(x>=250&&x<320){g_fftEvents.push_back({m.id,m.local,m.radio,0,m.target});m.last=SDL_GetTicks();m.fired=true;}save_state(g_statePath,true);return true;}}
  for(int i=int(g_fftMarkers.size())-1;i>=0;--i){auto& m=g_fftMarkers[i];float xx=fft_x(b,m.hz),yy=fft_y(b,m.threshold);int drag=0;if(std::abs(x-xx)<14&&y>=yy-22&&y<yy-4)drag=1;else if(i==g_fftSelected&&std::abs(y-yy)<8){if(std::abs(x-fft_x(b,m.hz-m.width*.5f))<8)drag=2;else if(std::abs(x-fft_x(b,m.hz+m.width*.5f))<8)drag=3;}if(!drag&&std::abs(x-xx)<14&&std::abs(y-yy)<8)drag=1;if(drag){g_fftSelected=i;g_fftDrag=drag;SDL_CaptureMouse(SDL_TRUE);return true;}}
  if(x>=b.x&&x<=b.x+b.w&&y>=b.y&&y<=b.y+b.h){if(clicks>=2&&g_fftMarkers.size()<128){pm_fft::Marker m;m.hz=fft_hz(b,x);m.width=std::max(24.f,m.hz*.2f);m.threshold=std::clamp(1-(y-b.y)/b.h,.05f,1.f);m.id=1;for(int id=1;id<=30;++id){if(std::none_of(g_fftMarkers.begin(),g_fftMarkers.end(),[id](const auto& a){return a.id==id;})){m.id=id;break;}}g_fftMarkers.push_back(m);g_fftSelected=int(g_fftMarkers.size())-1;save_state(g_statePath,true);}else g_fftSelected=-1;}
  return true;
 }
 static void fft_motion(Window& w,float x,float y){if(!g_fftDrag||!fft_has_selection())return;auto& m=g_fftMarkers[g_fftSelected];auto b=fft_box(w);g_fftTrashHover=g_fftDrag==1&&fft_trash(w,x,y);if(g_fftTrashHover)return;if(g_fftDrag==1){m.hz=fft_hz(b,x);m.threshold=std::clamp(1-(y-b.y)/b.h,.05f,1.f);}else m.width=std::clamp(2*std::abs(fft_hz(b,x)-m.hz),12.f,40000.f);}
 static void fft_up(Window& w,float x,float y){if(!g_fftDrag)return;if(fft_has_selection()){if(g_fftDrag==1&&fft_trash(w,x,y)){g_fftMarkers.erase(g_fftMarkers.begin()+g_fftSelected);g_fftSelected=-1;}else {fft_motion(w,x,y);g_fftMarkers[g_fftSelected].above=true;}}g_fftDrag=0;g_fftTrashHover=false;save_state(g_statePath,true);}
+// Trigger strip shares the exact time axis of the native clip.
+static pm_tl::Track* tl_ui_track(Window& w,bool create=false){
+    Layer* l=timeline_layer(w);if(!l||!l->sourceGroup)return nullptr;
+    if(g_tlSelectedGroup!=l->sourceGroup){g_tlSelectedGroup=l->sourceGroup;g_tlSelected=-1;g_tlTargetDropdown=g_tlDragging=g_tlDrop=g_tlDropdown=false;}
+    auto it=g_tlTracks.find(l->sourceGroup);if(it==g_tlTracks.end()){if(!create)return nullptr;it=g_tlTracks.emplace(l->sourceGroup,pm_tl::Track{}).first;}return &it->second;
+}
+static bool tl_ui_valid(pm_tl::Track* t){return t&&g_tlSelected>=0&&g_tlSelected<int(t->markers.size());}
+static bool tl_trash(Window& w,float x,float y){const auto b=timeline_box(w);float top=b.y-52;return std::abs(x-w.width*.5f)<24&&y>=top&&y<top+25;}
+static void tl_draw(Window& w){
+    auto b=timeline_box(w);float top=b.y-(w.timelineTriggersOpen?52:26);float c=w.width*.5f;
+    draw_timeline_button(12,top+1,112,23,w.timelineTriggersOpen?"ID-SPUR  v":"ID-SPUR  >",w.timelineTriggersOpen,true);
+    if(!w.timelineTriggersOpen)return;
+    auto color=g_tlDrop?ui::DANGER:g_tlDragging?ui::WHITE:ui::TEXT_MUTE;
+    ui::rrect(c-22,top,44,24,4,ui::with_alpha(color,.12f));ui::line(c-9,top+6,c+9,top+6,2,color);ui::line(c-4,top+3,c+4,top+3,2,color);ui::line(c-7,top+9,c-5,top+20,2,color);ui::line(c+7,top+9,c+5,top+20,2,color);ui::line(c-5,top+20,c+5,top+20,2,color);
+    Layer* l=timeline_layer(w);auto* t=tl_ui_track(w);if(!l||!l->sourceGroup)return;
+    const double dur=timeline_duration(*l);ui::rrect(b.tx,b.y+5,b.tw,23,3,ui::BG);
+    if(t)for(int i=0;i<int(t->markers.size());++i){const auto& m=t->markers[i];float x=b.tx+float(std::clamp(m.sec/dur,0.,1.))*b.tw;const float pop=m.fired?std::max(0.f,1.f-float(SDL_GetTicks()-m.last)/420.f):0.f;auto col=pop>0?ui::WHITE:i==g_tlSelected?(g_tlDrop?ui::DANGER:ui::WARN):m.sec>dur?ui::TEXT_MUTE:ui::ACCENT;const float half=11.f+4.f*pop, top=b.y+6.f-4.f*pop;ui::rrect(x-half,top,2*half, b.y+21.f-top,3,col);ui::triangle(x-4-2*pop,b.y+21,x+4+2*pop,b.y+21,x,b.y+31,col);char id[8];snprintf(id,sizeof(id),"%02d",m.id);ui_text(x-8,top+1,.76f,ui::BG,id);}
+    if(tl_ui_valid(t)){auto& m=t->markers[g_tlSelected];char id[24];snprintf(id,sizeof(id),"ID %02d v",m.id);draw_timeline_button(12,top+27,70,24,id,g_tlDropdown,true);draw_timeline_button(88,top+27,70,24,"LOKAL",m.local,true);draw_timeline_button(164,top+27,86,24,"ESP-NOW",m.radio,true);
+    draw_timeline_button(256,top+27,160,24,mesh_target_caption(m.target).c_str(),g_tlTargetDropdown,!g_serialLegacy);if(w.width>=490){char sec[24];snprintf(sec,sizeof(sec),"%.2f s",m.sec);ui_text(422,top+33,.8f,ui::TEXT_DIM,sec);}
+    if(g_tlDropdown){float y=b.y;ui::rrect(10,y,184,122,5,ui::SURFACE_TOP);for(int i=0;i<30;++i){char n[8];snprintf(n,sizeof(n),"%02d",i+1);draw_timeline_button(14+(i%5)*35,y+3+(i/5)*19,32,18,n,m.id==i+1,true);}}}
+    else ui_text(12,top+33,.8f,ui::TEXT_MUTE,"DOPPELKLICK: MARKER");
+    if(g_tlTargetDropdown&&tl_ui_valid(t))mesh_target_draw(mesh_target_y(w,b.y),t->markers[g_tlSelected].target);
+}
+static bool tl_down(Window& w,float x,float y,int clicks){
+    auto b=timeline_box(w);float top=b.y-(w.timelineTriggersOpen?52:26);auto* t=tl_ui_track(w);
+    if(g_tlTargetDropdown){
+        g_tlTargetDropdown=false;
+        const int target=mesh_target_hit(x,y,mesh_target_y(w,b.y));
+        if(tl_ui_valid(t)&&pm_meshlink::valid_target(target)){t->markers[g_tlSelected].target=target;save_state(g_statePath,true);}
+        return true;
+    }
+    if(g_tlDropdown){g_tlDropdown=false;float yy=b.y;if(tl_ui_valid(t)&&x>=14&&x<189&&y>=yy+3&&y<yy+117){t->markers[g_tlSelected].id=1+int((x-14)/35)+5*int((y-yy-3)/19);save_state(g_statePath,true);}return true;}
+    if(y<top||y>=b.y+(w.timelineTriggersOpen?32.f:0.f))return false;
+    if(y<top+26&&x>=12&&x<124){w.timelineTriggersOpen=!w.timelineTriggersOpen;g_tlTargetDropdown=g_tlDropdown=false;timeline_resize_to_sections(w);return true;}
+    if(!w.timelineTriggersOpen)return true;
+    Layer* l=timeline_layer(w);if(!l||!l->sourceGroup)return true;
+    const double dur=timeline_duration(*l);
+    if(y>=b.y&&y<b.y+32&&x>=b.tx-11&&x<=b.tx+b.tw+11){
+        if(t)for(int i=int(t->markers.size())-1;i>=0;--i)if(std::abs(x-(b.tx+float(std::clamp(t->markers[i].sec/dur,0.,1.))*b.tw))<12){g_tlSelected=i;g_tlDragging=true;SDL_CaptureMouse(SDL_TRUE);return true;}
+        if(clicks>=2){t=tl_ui_track(w,true);if(t&&t->markers.size()<128){pm_tl::Marker m;m.sec=std::clamp(double((x-b.tx)/b.tw),0.,1.)*dur;t->markers.push_back(m);g_tlSelected=int(t->markers.size())-1;save_state(g_statePath,true);}}else g_tlSelected=-1;return true;}
+    if(y>=top+26&&y<b.y&&tl_ui_valid(t)){auto& m=t->markers[g_tlSelected];if(x>=12&&x<82)g_tlDropdown=true;else if(x>=88&&x<158)m.local=!m.local;else if(x>=164&&x<250)m.radio=!m.radio;else if(x>=256&&x<416&&!g_serialLegacy){g_tlTargetDropdown=true;return true;}save_state(g_statePath,true);}return true;
+}
+static bool tl_motion(Window& w,float x,float y){if(!g_tlDragging)return false;auto* t=tl_ui_track(w);Layer* l=timeline_layer(w);if(!tl_ui_valid(t)||!l){g_tlDragging=false;return true;}g_tlDrop=tl_trash(w,x,y);if(!g_tlDrop){auto b=timeline_box(w);t->markers[g_tlSelected].sec=std::clamp(double((x-b.tx)/b.tw),0.,1.)*timeline_duration(*l);}return true;}
+static void tl_up(Window& w,float x,float y){if(!g_tlDragging)return;auto* t=tl_ui_track(w);if(tl_ui_valid(t)){if(tl_trash(w,x,y)){t->markers.erase(t->markers.begin()+g_tlSelected);g_tlSelected=-1;}else tl_motion(w,x,y);}g_tlDragging=g_tlDrop=false;save_state(g_statePath,true);}
+struct SourceMenuLayout {
+    Layer* source=nullptr;
+    float x=0,y=0,w=0,h=0;
+    std::vector<std::pair<const char*,PieAction>> actions;
+};
+static float timeline_source_arrow_x(const Window& w,const TimelineLayout& lay){
+    return float(w.width)-12.f-(lay.total>lay.visible?8.f:0.f)-32.f;
+}
+static SourceMenuLayout timeline_source_menu_layout(const Window& w){
+    SourceMenuLayout m;
+    if(!w.timelineSourceMenu || w.toolTab!=0 || !w.timelineSourcesOpen)return m;
+    const auto lay=timeline_layout(w);const auto sources=timeline_sources();
+    for(int i=0;i<lay.visible && lay.first+i<int(sources.size());++i){
+        Layer* l=sources[lay.first+i];if(l->sourceGroup!=w.timelineSourceMenu)continue;
+        const float row=lay.sourceRowsY+4.f+33.f*i;
+        if(row+29.f<=42.f || row>=w.height)return m;
+        m.source=l;
+        if(tl_playable(*l) && replacement_video_path(l->source))m.actions.push_back({"VIDEO AUSTAUSCHEN",PA_REPLACE_VIDEO});
+        if(pm_ip_camera::is_source(l->source))m.actions.push_back({"IP-ADRESSE ÄNDERN",PA_EDIT_IP_CAMERA});
+        m.actions.push_back({"QUELLE LÖSCHEN",PA_DELETE});
+        m.w=208.f;m.h=8.f+30.f*m.actions.size();
+        m.x=timeline_source_arrow_x(w,lay)+32.f-m.w;
+        m.y=std::clamp(row+30.f,43.f,std::max(43.f,float(w.height)-m.h-5.f));
+        return m;
+    }
+    return m;
+}
+static void draw_timeline_source_menu(Window& w){
+    const auto m=timeline_source_menu_layout(w);
+    if(!m.source){w.timelineSourceMenu=0;return;}
+    ui::rrect(m.x,m.y,m.w,m.h,ui::RADIUS,ui::SURFACE_TOP);
+    ui::rrect_stroke(m.x,m.y,m.w,m.h,ui::RADIUS,1.f,ui::ACCENT_MID);
+    for(size_t i=0;i<m.actions.size();++i)
+        draw_timeline_button(m.x+4.f,m.y+4.f+30.f*i,m.w-8.f,27.f,m.actions[i].first,false,true);
+}
+static bool timeline_source_menu_click(Window& w,float mx,float my){
+    if(!w.timelineSourceMenu)return false;
+    const auto m=timeline_source_menu_layout(w);const auto group=w.timelineSourceMenu;
+    w.timelineSourceMenu=0;
+    if(!m.source)return false;
+    if(mx>=m.x && mx<m.x+m.w && my>=m.y && my<m.y+m.h){
+        for(size_t i=0;i<m.actions.size();++i){
+            const float top=m.y+4.f+30.f*i;
+            if(my<top || my>=top+27.f)continue;
+            Layer* chosen=remote_find_source(group);if(!chosen)return true;
+            if(m.actions[i].second==PA_DELETE){
+                const SDL_MessageBoxButtonData buttons[]={{0,1,"LÖSCHEN"},{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT|SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT,0,"ABBRECHEN"}};
+                const SDL_MessageBoxData box={SDL_MESSAGEBOX_WARNING,w.sdl,"MOPPER · Quelle löschen","Quelle aus allen Projektoren entfernen? Die Mediendatei bleibt erhalten.",2,buttons,nullptr};
+                int answer=0;if(SDL_ShowMessageBox(&box,&answer)==0 && answer==1){
+                    if(Layer* selected=timeline_layer(w);selected && selected->sourceGroup==group)w.timelineTarget=nullptr;
+                    remote_command("DEL "+std::to_string(group));
+                }
+            }else{
+                w.timelineTarget=chosen;
+                if(g_editor)select_layer_ptr(*g_editor,chosen);
+                tool_dispatch(w,m.actions[i].second);
+            }
+            break;
+        }
+        return true;
+    }
+    // Outside click closes the menu without triggering another control.
+    return true;
+}
 static void draw_timeline_shell(Window& w){
     // Vor dem Vergleich Gruppen-IDs nur noch gueltige Layer dereferenzieren.
     Layer* selected=timeline_layer(w);
@@ -10697,6 +12430,9 @@ static void draw_timeline_shell(Window& w){
     glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     // Same tab layout for drawing, clicking and native window hit testing.
     ui::rect(0.f,0.f,width,42.f,ui::BG);
+    // Dedicated 30 px grip, not squeezed away by contextual tabs.
+    const auto gripCol=ui_hover(6.f,8.f,30.f,29.f)?ui::TEXT:ui::TEXT_MUTE;
+    for(int i=0;i<3;++i)for(int j=0;j<2;++j)ui::circle(15.f+6.f*j,15.f+6.f*i,1.6f,gripCol);
     for(const auto& tab:tool_tabs(w)){
         const int id=tab.id;
         const bool active=w.toolTab==id;
@@ -10733,7 +12469,12 @@ static void draw_timeline_shell(Window& w){
             std::snprintf(sourceCountLabel,sizeof(sourceCountLabel),"%d–%d / %d",lay.first+1,lay.first+lay.visible,lay.total);
         else std::snprintf(sourceCountLabel,sizeof(sourceCountLabel),"%d",lay.total);
     }
-    ui_section_header(x,lay.sourceHeaderY,cw,30.f,"QUELLEN",w.timelineSourcesOpen,false,sourceCountLabel);
+    std::string sourceMeta=sourceCountLabel;
+    if(!w.timelineSourcesOpen && selected){
+        sourceMeta=source_display_name(*selected);
+    }
+    ui_section_header(x,lay.sourceHeaderY,cw-115.f,30.f,"QUELLEN",w.timelineSourcesOpen,false,sourceMeta.c_str());
+    draw_timeline_button(width-119.f,lay.sourceHeaderY+2.f,111.f,26.f,g_allPause?"RESUME ALL":"ALL PAUSE",g_allPause,true);
     if(w.timelineSourcesOpen){
         const auto sources=timeline_sources();
         if(sources.empty())
@@ -10757,9 +12498,15 @@ static void draw_timeline_shell(Window& w){
             const ui::Col grip=dragging?ui::ACCENT:((hover && g_uiHoverX<41.f)?ui::TEXT:ui::TEXT_MUTE);
             for(int col=0;col<2;col++)for(int dot=0;dot<3;dot++)
                 ui::circle(x+15.f+col*6.f,rowY+8.5f+dot*6.f,1.4f,grip);
-            const std::string label=(pm_ip_camera::is_source(l->source)?std::string("IP · ")+pm_ip_camera::uri(l->source):std::filesystem::path(l->source).filename().string());
+            const std::string label=source_display_name(*l);
             const std::string status=timeline_source_status(*l);
-            float chipX=rx+rw-8.f;
+            const float arrowX=timeline_source_arrow_x(w,lay);
+            const bool menuOpen=w.timelineSourceMenu==l->sourceGroup;
+            draw_timeline_button(arrowX,rowY+2.f,30.f,rh-4.f,"",menuOpen,true);
+            const float arrowY=rowY+rh*.5f;
+            ui::line(arrowX+10.f,arrowY+(menuOpen?2.f:-2.f),arrowX+15.f,arrowY+(menuOpen?-3.f:3.f),1.6f,ui::TEXT);
+            ui::line(arrowX+15.f,arrowY+(menuOpen?-3.f:3.f),arrowX+20.f,arrowY+(menuOpen?2.f:-2.f),1.6f,ui::TEXT);
+            float chipX=arrowX-6.f;
             if(!status.empty()){
                 // Status als kleine Marke am Zeilenende.
                 const ui::Col tone=timeline_status_color(*l,status);
@@ -10768,7 +12515,13 @@ static void draw_timeline_shell(Window& w){
                 ui::rrect(chipX,rowY+6.f,chipW,rh-12.f,(rh-12.f)*.5f,ui::with_alpha(tone,.16f));
                 ui_text(chipX+8.f,ui_text_y(rowY,rh,.80f),.80f,ui::mix(tone,ui::TEXT,.25f),status.c_str(),.8f);
             }
-            const std::string clipped=timeline_short_label(label,chipX-(x+34.f)-10.f,1.f);
+            std::string clipped=label;
+            const float nameWidth=std::max(0.f,chipX-(x+34.f)-10.f);
+            while(!clipped.empty() && pie_font_width(1.f,clipped.c_str())>nameWidth){
+                size_t last=clipped.size()-1;
+                while(last>0 && (static_cast<unsigned char>(clipped[last])&0xC0)==0x80)--last;
+                clipped.resize(last);
+            }
             ui_text(x+34.f,ui_text_y(rowY,rh,1.f),1.f,
                     (active||hover)?ui::TEXT:ui::TEXT_DIM,clipped.c_str());
             if(target && w.timelineSourceDragTo!=w.timelineSourceDragFrom)
@@ -10793,10 +12546,15 @@ static bool timeline_shell_mouse_down(Window& w,float mx,float my,int clicks=1){
     tool_sync_tab(w);
     const TimelineLayout ui=timeline_layout(w);
     if(mx<0.f || mx>float(w.width))return true;
-    if(my>=10.f && my<=35.f){
+    if(timeline_source_menu_click(w,mx,my))return true;
+    if(mx>=w.width-16.f && my>=w.height-16.f){
+        w.toolResizeActive=true;w.toolManualHeight=true;w.toolResizeX=mx;w.toolResizeY=my;
+        w.toolResizeW=w.width;w.toolResizeH=w.height;SDL_CaptureMouse(SDL_TRUE);return true;
+    }
+    if(my>=8.f && my<=38.f){
         const int newTab=pm_tool_tabs::hit(tool_tabs(w),mx);
         if(newTab>=0){
-            if(w.toolTab!=newTab){g_fftDropdown=false;g_fftDrag=0;g_fftTrashHover=false;w.toolTab=newTab;w.toolScroll=0.f;w.toolDragging=-1;
+            if(w.toolTab!=newTab){g_fftTargetDropdown=g_manualTargetDropdown=g_fftDropdown=g_manualDropdown=false;g_tlTargetDropdown=g_tlDropdown=g_tlDragging=g_tlDrop=false;g_fftDrag=0;g_fftTrashHover=false;w.toolTab=newTab;w.toolScroll=0.f;w.toolDragging=-1;
                 if(newTab==1)w.toolGroups |= uint32_t(1)<<TG_PLUGINS;
                 if(newTab==pm_tool_tabs::MODULE || newTab==pm_tool_tabs::BLOB)for(int j=TG_PLUGIN_0;j<=TG_PLUGIN_7;++j)
                     w.toolGroups|=uint32_t(1)<<j;
@@ -10806,7 +12564,7 @@ static bool timeline_shell_mouse_down(Window& w,float mx,float my,int clicks=1){
         if(mx>=float(w.width)-38.f){
             w.timelineDrag=-1;timeline_reset_source_drag(w);
             SDL_HideWindow(w.sdl);
-            SDL_ShowCursor(g_editMode ? SDL_ENABLE : SDL_DISABLE);
+            SDL_ShowCursor(g_editMode && !g_remoteEditCursorSuppressed ? SDL_ENABLE : SDL_DISABLE);
             return true;
         }
         if(mx>=float(w.width)-112.f && mx<=float(w.width)-41.f){
@@ -10814,7 +12572,11 @@ static bool timeline_shell_mouse_down(Window& w,float mx,float my,int clicks=1){
         }
         // SDL HitTest bietet native Fensterbewegung. Bei WMs ohne HitTest
         // faellt die Kopfzeile auf eine manuelle Bewegung zurueck.
-        if(!w.timelineNativeHitTest && mx<float(w.width)-115.f){
+        if(pm_tool_tabs::draggable(tool_tabs(w),mx,my,float(w.width))){
+            // A native hit-test normally consumes this press. If delivered,
+            // use the X11 fallback; Wayland uses native window decorations.
+            const char* driver=SDL_GetCurrentVideoDriver();
+            if(driver && std::string(driver)=="wayland")return true;
             w.timelineTitleDragging=true;
             SDL_GetGlobalMouseState(&w.timelineTitlePointerX,&w.timelineTitlePointerY);
             SDL_GetWindowPosition(w.sdl,&w.timelineTitleWindowX,&w.timelineTitleWindowY);
@@ -10825,7 +12587,9 @@ static bool timeline_shell_mouse_down(Window& w,float mx,float my,int clicks=1){
     if(my<42.f)return true;
     if(w.toolTab==pm_tool_tabs::FFT)return fft_down(w,mx,my,clicks);
     if(w.toolTab!=0)return tool_extra_mouse_down(w,mx,my);
+    if(g_tlTargetDropdown&&w.timelineSectionOpen)return tl_down(w,mx,my,clicks);
     if(my>=ui.sourceHeaderY && my<ui.sourceRowsY){
+        if(mx>=w.width-119.f){all_pause_set(!g_allPause);return true;}
         w.timelineSourcesOpen=!w.timelineSourcesOpen;
         timeline_resize_to_sections(w);return true;
     }
@@ -10835,6 +12599,11 @@ static bool timeline_shell_mouse_down(Window& w,float mx,float my,int clicks=1){
         if(my>=ui.sourceRowsY+4.f && row>=0 && row<ui.visible &&
             ui.first+row<(int)sources.size()){
             const int index=ui.first+row;
+            const float arrowX=timeline_source_arrow_x(w,ui);
+            if(mx>=arrowX && mx<arrowX+32.f){
+                w.timelineSourceMenu=sources[index]->sourceGroup;
+                return true;
+            }
             if(mx<41.f){
                 w.timelineSourceDragFrom=index;
                 w.timelineSourceDragTo=index;
@@ -10855,8 +12624,8 @@ static bool timeline_shell_mouse_down(Window& w,float mx,float my,int clicks=1){
         w.timelineSectionOpen=!w.timelineSectionOpen;
         timeline_resize_to_sections(w);return true;
     }
-    if(w.timelineSectionOpen && my>=ui.timelineBodyY &&
-       my<ui.timelineBodyY+306.f)
+    if(w.timelineSectionOpen && tl_down(w,mx,my,clicks))return true;
+    if(w.timelineSectionOpen && my>=ui.timelineBodyY && my<ui.timelineBodyY+306.f+(w.timelineTriggersOpen?52.f:26.f))
         return timeline_mouse_down(w,mx,my);
     return tool_extra_mouse_down(w,mx,my);
 }
@@ -10867,28 +12636,26 @@ static void draw_timeline_panel(Window& w){
     glDisable(GL_TEXTURE_2D);gl_UseProgram(0);glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
     ui::rrect(b.x,b.y,b.w,b.h,8.f,ui::SURFACE);
-    // Kopfzeile der Karte: gedaempftes Etikett, daneben der Dateiname.
-    const float labelW=ui_text_width(.82f,"MEDIUM",1.2f);
-    ui_text(b.x+14.f,ui_text_y(b.y,31.f,.82f),.82f,ui::TEXT_MUTE,"MEDIUM",1.2f);
-    ui::rect(b.x+12.f,b.y+31.f,b.w-24.f,1.f,ui::LINE);
-    const float nameX=b.x+14.f+labelW+12.f;
     if(!l){
-        ui_text(nameX,ui_text_y(b.y,31.f,1.02f),1.02f,ui::TEXT_DIM,"KEIN MEDIUM AUSGEWÄHLT");
         const char* hint="QUELLEN ÖFFNEN UND EIN MEDIUM WÄHLEN";
         ui_text(b.x+(b.w-ui_text_width(.95f,hint,.6f))*.5f,b.y+84.f,.95f,ui::TEXT_MUTE,hint,.6f);
         return;
     }
+    const bool live=tl_live(*l);
+    const bool visualFades=!live||timed_visual_source(*l);
     const double dur=timeline_duration(*l);
-    const double start=std::clamp(l->playtimeStart,0.0,dur);
-    const double end=std::clamp(l->playtimeMax>0?l->playtimeMax:dur,start,dur);
-    const double fi=std::clamp(l->fadeIn,0.0,end-start);
-    const double fo=std::clamp(l->fadeOut,0.0,end-start);
+    const double start=live?0.:std::clamp(l->playtimeStart,0.0,dur);
+    const double end=live?dur:std::clamp(l->playtimeMax>0?l->playtimeMax:dur,start,dur);
+    const double fi=visualFades?std::clamp(l->fadeIn,0.0,end-start):0.;
+    const double fo=visualFades?std::clamp(l->fadeOut,0.0,end-start):0.;
     // Live-Playhead: Decoderzeit, nicht die Mausposition. Beim Warten auf
     // den naechsten Loop am Schnittende stehen lassen.
     double playPos=l->currentPos;
-    if(l->loopPauseWaiting)playPos=(l->rate<0?start:end);
+    if(live)playPos=tl_live_position(*l);
+    else if(l->triggerWait)playPos=l->triggerWait==1?start:end;
+    else if(l->loopPauseWaiting)playPos=(l->rate<0?start:end);
     else if(l->fileTriggerActive && !g_editMode){
-        const double elapsed=pm_playback_timing::elapsed(SDL_GetTicks(),l->fileTriggerStarted);
+        const double elapsed=pm_playback_timing::elapsed(layer_playback_tick(*l,SDL_GetTicks()),l->fileTriggerStarted);
         playPos=l->rate<0?end-elapsed:start+elapsed;
     }
     if(w.timelineDrag==10)playPos=w.timelineScrubTime;
@@ -10897,10 +12664,8 @@ static void draw_timeline_panel(Window& w){
     char clock[64];
     std::snprintf(clock,sizeof(clock),"%.1f / %.1f s",std::clamp(playPos-start,0.0,end-start),end-start);
     const float clockW=ui_text_width(.90f,clock);
-    ui_text(b.x+b.w-14.f-clockW,ui_text_y(b.y,31.f,.90f),.90f,ui::TEXT_DIM,clock);
-    const std::string name=timeline_short_label((pm_ip_camera::is_source(l->source)?std::string("IP-KAMERA"):std::filesystem::path(l->source).filename().string()),
-                                                b.x+b.w-14.f-clockW-12.f-nameX,1.02f);
-    ui_text(nameX,ui_text_y(b.y,31.f,1.02f),1.02f,ui::TEXT,name.c_str());
+    const float clockY=b.y-(w.timelineTriggersOpen?52.f:26.f);
+    ui_text(b.x+b.w-14.f-clockW,ui_text_y(clockY,25.f,.90f),.90f,ui::TEXT_DIM,clock);
 
     auto pos=[&](double sec){return b.tx+float(sec/dur)*b.tw;};
     const float x0=pos(start),x1=pos(end);
@@ -10939,15 +12704,15 @@ static void draw_timeline_panel(Window& w){
         glEnd();
         ui::line(edgeX,blurB-9.f,handleX,blurB,1.f,ui::with_alpha(ui::BLUR,.85f));
     };
-    if(l->blurStart>.001)blur_wedge(x0,bs);
-    if(l->blurEnd>.001)blur_wedge(x1,be);
+    if(visualFades&&l->blurStart>.001)blur_wedge(x0,bs);
+    if(visualFades&&l->blurEnd>.001)blur_wedge(x1,be);
     // Trim/Crop genau MITTIG auf dem Clip-Balken: weisser <I>-Griff.
     auto trim_handle=[&](float hx){
         ui::rrect(hx-1.5f,b.y+68.f,3.f,27.f,1.5f,ui::WHITE);
         ui::triangle(hx-7.5f,b.y+77.f,hx-3.5f,b.y+81.5f,hx-7.5f,b.y+86.f,ui::WHITE);
         ui::triangle(hx+7.5f,b.y+77.f,hx+3.5f,b.y+81.5f,hx+7.5f,b.y+86.f,ui::WHITE);
     };
-    trim_handle(x0);trim_handle(x1);
+    if(!live){trim_handle(x0);trim_handle(x1);}
     // Fade: kleine weisse RAMPE am oberen Balkenrand. Einblenden steigt zum
     // Griffpunkt hin an, Ausblenden faellt von ihm ab - das Symbol zeigt also
     // selbst, was der Griff tut. Die Spitze sitzt genau auf dem Zeitpunkt.
@@ -10956,7 +12721,7 @@ static void draw_timeline_panel(Window& w){
         ui::triangle(foot,base,hx,base,hx,top,ui::WHITE);
         ui::line(hx,top-1.f,hx,base+1.f,1.6f,ui::WHITE);
     };
-    fade_handle(pos(end-fo),false);fade_handle(pos(start+fi),true);
+    if(visualFades){fade_handle(pos(end-fo),false);fade_handle(pos(start+fi),true);}
     // Blur: blauer TROPFEN unter dem Balken (Spitze oben am Clip-Rand).
     auto blur_handle=[&](float hx){
         const float tip=b.y+103.f,cy=b.y+112.5f,rad=5.2f;
@@ -10964,10 +12729,10 @@ static void draw_timeline_panel(Window& w){
         ui::circle(hx,cy,rad,ui::BLUR);
         ui::circle(hx-1.6f,cy-1.2f,1.3f,ui::with_alpha(ui::WHITE,.75f)); // Glanzpunkt
     };
-    blur_handle(bs);blur_handle(be);
+    if(visualFades){blur_handle(bs);blur_handle(be);}
     const float head=pos(playPos);
-    const bool canSeek=pm_timeline_can_seek(*l);
-    const ui::Col headColor=canSeek?ui::WARN:ui::TEXT_MUTE;
+    const bool canSeek=live?g_editMode:pm_timeline_can_seek(*l);
+    const ui::Col headColor=(live||canSeek)?ui::WARN:ui::TEXT_MUTE;
     ui::line(head,b.y+42.f,head,b.y+109.f,3.4f,ui::with_alpha(ui::BG,.55f));
     ui::line(head,b.y+42.f,head,b.y+109.f,1.5f,headColor);
     ui::rrect(head-7.f,b.y+33.f,14.f,10.f,3.f,headColor);
@@ -10984,41 +12749,46 @@ static void draw_timeline_panel(Window& w){
     const float endMarkX=std::max(x1-endMarkW,startMarkX+startMarkW+8.f);
     if(endMarkX+endMarkW<=b.tx+b.tw+1.f)ui_text(endMarkX,b.y+121.f,.80f,ui::TEXT_MUTE,mark);
 
-    // Loop-Pause: ein zusammenhaengender Dreifach-Schalter (Trefferzellen b.w/3).
-    const char* modes[3]={"OHNE PAUSE","FESTE PAUSE","ZUFALLSPAUSE"};
-    const float segX=b.x+12.f,segW=b.w-24.f,segY=b.y+140.f,segH=27.f;
-    ui::rrect(segX,segY,segW,segH,6.f,ui::SURFACE_HI);
-    for(int i=0;i<3;i++){
-        const float cellX=segX+i*segW/3.f,cellW=segW/3.f;
-        const bool active=i==l->loopPauseMode;
-        const bool hover=ui_hover(b.x+i*b.w/3.f,segY,b.w/3.f,32.f);
-        if(active){
-            ui::rrect(cellX+2.f,segY+2.f,cellW-4.f,segH-4.f,4.5f,ui::ACCENT_DEEP);
-            ui::rrect_stroke(cellX+2.f,segY+2.f,cellW-4.f,segH-4.f,4.5f,1.f,ui::ACCENT_MID);
-        }else if(hover)ui::rrect(cellX+2.f,segY+2.f,cellW-4.f,segH-4.f,4.5f,ui::SURFACE_TOP);
-        const float scale=std::min(.92f,(cellW-12.f)/std::max(1.f,ui_text_width(1.f,modes[i],.5f)));
-        ui_text(cellX+(cellW-ui_text_width(scale,modes[i],.5f))*.5f,ui_text_y(segY,segH,scale),scale,
-                active?ui::mix(ui::TEXT,ui::ACCENT,.22f):(hover?ui::TEXT:ui::TEXT_DIM),modes[i],.5f);
+    if(live){
+        // Clock-only cycle length (same seconds axis as the IDs). For photos
+        // and cameras this also sets the existing one-shot trigger duration.
+        draw_timeline_button(b.x+16,b.y+140,54,28,"−",false,true);
+        draw_timeline_button(b.x+b.w-70,b.y+140,54,28,"+",false,true);
+        char cycle[64];snprintf(cycle,sizeof(cycle),"ZYKLUS %.1f s",dur);
+        ui_text(b.x+(b.w-ui_text_width(.95f,cycle))*.5f,b.y+148,.95f,ui::TEXT,cycle);
+        const float by=b.py+15.f;
+        ui::rrect(b.px,by,b.pw,4,2,ui::LINE);
+        const float dx=b.px+float(pm_tl::seconds_slider(dur))*b.pw;
+        ui::rrect(b.px,by,std::max(2.f,dx-b.px),4,2,ui::ACCENT_MID);
+        ui::circle(dx,by+2,7,ui::SURFACE);ui::circle(dx,by+2,5.2f,ui::WARN);
+
+        constexpr float gap=8.f;
+        const float cw=(b.w-32.f-2*gap)/3,buttons=b.y+226;
+        const auto it=g_tlTracks.find(l->sourceGroup);
+        const bool paused=it!=g_tlTracks.end()&&it->second.live.paused;
+        draw_timeline_button(b.x+16,buttons,cw,31,"TAKT NEU",false,true);
+        draw_timeline_transport(b.x+16+cw+gap,buttons,cw,31,paused,true);
+        draw_timeline_button(b.x+16+2*(cw+gap),buttons,cw,31,
+            l->explicitlyHidden&&!l->visible?"HIDE":"SICHTBAR",l->visible,true);
+        const char* label=!l->visible?"WARTE AUF TRIGGER":paused||tl_live_media_paused(*l)?"ZEITUHR PAUSIERT":
+            l->triggerActive&&timed_visual_source(*l)?"TRIGGER · EIN DURCHLAUF":"LIVE · ZEITUHR LOOP";
+        ui_text(b.px,b.y+206,.82f,ui::TEXT_MUTE,label,.5f);
+        if(l->pipeline||(l->isShader&&l->shaderModule))
+            draw_timeline_button(b.x+16,b.y+264,b.w-32,31,tl_live_media_paused(*l)?"MEDIUM WEITER":"MEDIUM PAUSIEREN",tl_live_media_paused(*l),true);
+        return;
     }
-    const float barY=b.py+15.f;
-    ui::rrect(b.px,barY,b.pw,4.f,2.f,ui::with_alpha(ui::LINE,l->loopPauseMode?1.f:.55f));
-    if(l->loopPauseMode){
-        const float xMin=b.px+float(l->loopPauseMin/120.)*b.pw;
-        const float xMax=b.px+float((l->loopPauseMode==1?l->loopPauseMin:l->loopPauseMax)/120.)*b.pw;
-        // Feste Pause: Balken ab 0. Zufall: Balken zeigt den Bereich Min..Max.
-        if(l->loopPauseMode==1)ui::rrect(b.px,barY,std::max(4.f,xMin-b.px),4.f,2.f,ui::with_alpha(ui::WARN,.75f));
-        else ui::rrect(xMin,barY,std::max(4.f,xMax-xMin),4.f,2.f,ui::with_alpha(ui::WARN,.75f));
+    for(int row=0;row<2;++row){
+        const bool before=row==1;const float y=b.y+137.f+43.f*row;
+        const double lo=before?l->triggerDelayMin:l->loopPauseMin,hi=before?l->triggerDelayMax:l->loopPauseMax;
+        const float limit=before?5.f:120.f;
+        char label[100];std::snprintf(label,sizeof(label),"%s %.1f - %.1f s",before?"STARTVERZOEGERUNG":"PAUSE DANACH",lo,hi);
+        ui_text(b.px,y,.9f,ui::TEXT_DIM,label,.4f);
+        const float barY=y+22.f,xMin=b.px+float(lo/limit)*b.pw,xMax=b.px+float(hi/limit)*b.pw;
+        ui::rrect(b.px,barY,b.pw,4.f,2.f,ui::LINE);
+        ui::rrect(xMin,barY,std::max(2.f,xMax-xMin),4.f,2.f,ui::WARN);
         ui::circle(xMin,barY+2.f,7.f,ui::SURFACE);ui::circle(xMin,barY+2.f,5.2f,ui::WARN);
-        if(l->loopPauseMode==2){
-            ui::circle(xMax,barY+2.f,7.f,ui::SURFACE);
-            ui::circle(xMax,barY+2.f,5.2f,ui::mix(ui::WARN,ui::DANGER,.6f));
-        }
+        ui::circle(xMax,barY+2.f,7.f,ui::SURFACE);ui::circle(xMax,barY+2.f,5.2f,ui::mix(ui::WARN,ui::DANGER,.6f));
     }
-    char pause[95];
-    if(l->loopPauseMode==0)std::snprintf(pause,sizeof(pause),"LOOP OHNE PAUSE");
-    else if(l->loopPauseMode==1)std::snprintf(pause,sizeof(pause),"PAUSE %.1f s",l->loopPauseMin);
-    else std::snprintf(pause,sizeof(pause),"ZUFALLSPAUSE %.1f – %.1f s",l->loopPauseMin,l->loopPauseMax);
-    ui_text(b.x+17.f,b.y+206.f,.90f,l->loopPauseMode?ui::TEXT_DIM:ui::TEXT_MUTE,pause,.4f);
     constexpr float gap=8.f;
     const float cw=(b.w-32.f-2.f*gap)/3.f,by=b.y+226.f;
     const bool paused=l->isShader && l->shaderModule ? l->shaderModule->paused:l->paused;
@@ -11047,10 +12817,13 @@ static void close_timeline_tool(){
     if(!g_timelineTool)return;
     SDL_CaptureMouse(SDL_FALSE);
     g_timelineTool->timelineDrag=-1;
-    g_timelineTool->timelineTitleDragging=false;
+    g_timelineTool->timelineSourceMenu=0;
+    g_tlTargetDropdown=g_tlDragging=g_tlDrop=g_tlDropdown=false;
+    g_fftTargetDropdown=g_manualTargetDropdown=g_manualDropdown=g_fftDropdown=false;
+    g_timelineTool->timelineTitleDragging=false;g_timelineTool->toolResizeActive=false;
     timeline_reset_source_drag(*g_timelineTool);
     SDL_HideWindow(g_timelineTool->sdl);
-    SDL_ShowCursor(g_editMode ? SDL_ENABLE : SDL_DISABLE);
+    SDL_ShowCursor(g_editMode && !g_remoteEditCursorSuppressed ? SDL_ENABLE : SDL_DISABLE);
 }
 // SDL hit testing: drahtlose UI ohne System-Fenstertitel, aber weiterhin
 // per Kopfzeile verschiebbar und am Rand skalierbar (X11; Wayland WM-abhaengig).
@@ -11082,7 +12855,7 @@ static void pm_timeline_refresh_scale(Window& t){
     const int idx=SDL_GetWindowDisplayIndex(t.sdl);
     if(idx<0)return;
     const float wanted=pm_ui_display_scale(idx);
-    if(std::fabs(wanted-t.toolUiScale)<.035f)return;
+    if(std::fabs(wanted-t.toolUiScale)<.035f){t.displayIdx=idx;return;}
     const float old=t.toolUiScale;
     int rawW=0,rawH=0;SDL_GetWindowSize(t.sdl,&rawW,&rawH);
     const int logicalW=pm_ui_scale::physical(rawW,1.f/old);
@@ -11095,8 +12868,7 @@ static void pm_timeline_refresh_scale(Window& t){
     t.height=pm_ui_scale::physical(rawH,1.f/old);
     SDL_SetWindowMinimumSize(t.sdl,pm_ui_scale::physical(430,wanted),
                                      pm_ui_scale::physical(118,wanted));
-    SDL_SetWindowSize(t.sdl,pm_ui_scale::physical(t.width,wanted),
-                           pm_ui_scale::physical(t.height,wanted));
+    timeline_request_size(t,t.width,t.height);
     timeline_resize_to_sections(t);
     fprintf(stderr,"[UI] Werkzeugfenster auf Display %d: %.0f%% (vorher %.0f%%)\n",
             idx,100.f*wanted,100.f*old);
@@ -11123,10 +12895,12 @@ static void open_timeline_tool(Layer* chosen,int displayIdx){
         SDL_Rect usable{};
         if(SDL_GetDisplayUsableBounds(displayIdx,&usable)!=0)usable={0,0,1280,720};
         const int initialWidth=std::min(pm_ui_scale::physical(520,uiScale),std::max(430,usable.w-30));
+        const char* driver=SDL_GetCurrentVideoDriver();
+        const bool decorated=(driver && std::string(driver)=="wayland") || std::getenv("WAYLAND_DISPLAY");
         SDL_Window* win=SDL_CreateWindow("MOPPER - WERKZEUGE",
             SDL_WINDOWPOS_CENTERED_DISPLAY(displayIdx),SDL_WINDOWPOS_CENTERED_DISPLAY(displayIdx),
             initialWidth,pm_ui_scale::physical(362,uiScale),SDL_WINDOW_OPENGL|SDL_WINDOW_RESIZABLE|SDL_WINDOW_HIDDEN
-                    |SDL_WINDOW_BORDERLESS|SDL_WINDOW_ALWAYS_ON_TOP);
+                    |(decorated?0u:SDL_WINDOW_BORDERLESS)|SDL_WINDOW_ALWAYS_ON_TOP);
         if(!win){SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT,0);
             fprintf(stderr,"[Zeitleiste] Fenster: %s\n",SDL_GetError());return;}
         SDL_Surface* icon=IMG_Load("mapper-icon.png");
@@ -11149,13 +12923,16 @@ static void open_timeline_tool(Layer* chosen,int displayIdx){
         int physicalW=0,physicalH=0;SDL_GetWindowSize(win,&physicalW,&physicalH);
         t->width=pm_ui_scale::physical(physicalW,1.f/uiScale);
         t->height=pm_ui_scale::physical(physicalH,1.f/uiScale);
+        t->toolExpectedHeight=physicalH;
         fprintf(stderr,"[UI] Werkzeugfenster Display %d: %.0f%% (%d x %d echte Pixel)\n",
                 displayIdx,int(uiScale*100.f+.5f)*1.f,physicalW,physicalH);
         g_timelineTool=t;
         g_videoRingMultiContext=true;
-        t->timelineNativeHitTest=(SDL_SetWindowHitTest(win,timeline_native_hit_test,nullptr)==0);
-        if(!t->timelineNativeHitTest)
-            fprintf(stderr,"[Zeitleiste] Native Fensterbewegung nicht verfuegbar: %s; manueller Fallback\n",SDL_GetError());
+        t->timelineNativeHitTest=!decorated && SDL_SetWindowHitTest(win,timeline_native_hit_test,nullptr)==0;
+        if(!t->timelineNativeHitTest){
+            SDL_SetWindowBordered(win,SDL_TRUE);
+            fprintf(stderr,"[Zeitleiste] System-Titelleiste fuer sichere Fensterbewegung und Skalierung\n");
+        }
         SDL_GL_MakeCurrent(win,ctx);SDL_GL_SetSwapInterval(0);
         timeline_resize_to_sections(*t);
     }
@@ -11505,6 +13282,7 @@ static Layer* pie_current_layer(Window& w){
 }
 static void select_layer_ptr(Window& w,Layer* layer){
     if(!layer)return;
+    select_source_globally(layer);
     auto it=std::find(w.layers.begin(),w.layers.end(),layer);
     if(it!=w.layers.end()){
         w.activeLayer=int(it-w.layers.begin());w.externalMedia=nullptr;
@@ -11696,8 +13474,9 @@ static bool pm_session_confirm(const std::string& message,const std::string& acc
     const int rc=std::system(cmd.c_str());
     return rc!=-1 && WIFEXITED(rc) && WEXITSTATUS(rc)==0;
 }
+static bool g_remoteConversionQuiet=false;
 static void pm_session_error(Window& w,const std::string& reason){
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · Session",reason.c_str(),w.sdl);
+    if(!g_remoteConversionQuiet)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · Session",reason.c_str(),w.sdl);
     fprintf(stderr,"[SESSION] %s\n",reason.c_str());
 }
 static std::string pm_session_text_dialog(const std::string& current){
@@ -11742,6 +13521,96 @@ static bool pm_session_save_project(Window& w){
     }
     return true;
 }
+// The GTK chooser and migration run as a child process. Never block SDL
+// on fgets/pclose/system while a desktop dialog is waiting for input.
+struct PMProjectDialog {
+    pid_t pid=-1;
+    std::string result;
+    bool toolWasVisible=false,overviewWasVisible=false;
+};
+static PMProjectDialog g_projectDialog;
+static bool pm_project_dialog_busy(){return g_projectDialog.pid>0;}
+static bool pm_project_window_shown(Window* w){
+    return w && w->sdl && (SDL_GetWindowFlags(w->sdl)&SDL_WINDOW_SHOWN)
+        && !(SDL_GetWindowFlags(w->sdl)&SDL_WINDOW_HIDDEN);
+}
+static void pm_project_restore_tools(){
+    if(g_projectDialog.overviewWasVisible && g_overviewTool)
+        SDL_ShowWindow(g_overviewTool->sdl);
+    if(g_projectDialog.toolWasVisible && g_timelineTool){
+        SDL_ShowWindow(g_timelineTool->sdl);
+        timeline_set_pinned(*g_timelineTool,g_timelineTool->timelinePinned);
+    }
+    g_projectDialog.toolWasVisible=g_projectDialog.overviewWasVisible=false;
+}
+static void pm_project_choose(Window& w){
+    if(pm_project_dialog_busy())return;
+    if(!g_sessionEnabled||!g_editMode){
+        pm_session_error(w,"Projektordner nur im EDIT-Modus einer normalen Session wechseln.");return;
+    }
+    if(g_remote.enabled){
+        pm_session_error(w,"Bitte zuerst REMOTE ausschalten und laufende Handy-Uploads beenden.");return;
+    }
+    if(!pm_session_save_project(w))return;
+    std::error_code ec;
+    auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
+    if(ec){pm_session_error(w,"Programmordner nicht gefunden.");return;}
+    char tmp[]="/tmp/mopper-project-dialog-XXXXXX";
+    const int fd=mkstemp(tmp);
+    if(fd<0){pm_session_error(w,"Projektordner-Dialog konnte nicht vorbereitet werden.");return;}
+    close(fd);
+    std::vector<std::string> args={"python3",(exe.parent_path()/"project_dialog.py").string(),
+        "--source",g_sessionManager.project_root.string(),"--active",g_sessionManager.active_name,
+        "--result",tmp};
+    if(pm_project::is_default(g_sessionManager.project_root))args.push_back("--legacy");
+    std::vector<char*> argv;
+    for(auto& arg:args)argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    // Hide floating, always-on-top windows before GTK maps its dialog.
+    // Keep their pin preference and visibility for cancel/error restoration.
+    g_projectDialog.toolWasVisible=pm_project_window_shown(g_timelineTool);
+    g_projectDialog.overviewWasVisible=pm_project_window_shown(g_overviewTool);
+    if(g_projectDialog.toolWasVisible)close_timeline_tool();
+    if(g_projectDialog.overviewWasVisible)SDL_HideWindow(g_overviewTool->sdl);
+    SDL_CaptureMouse(SDL_FALSE);SDL_ShowCursor(SDL_ENABLE);
+    posix_spawnattr_t attr;
+    int rc=posix_spawnattr_init(&attr);
+    const bool attrOk=rc==0;
+    if(!rc)rc=posix_spawnattr_setpgroup(&attr,0);
+    if(!rc)rc=posix_spawnattr_setflags(&attr,POSIX_SPAWN_SETPGROUP);
+    pid_t child=-1;extern char** environ;
+    if(!rc)rc=posix_spawnp(&child,"python3",nullptr,&attr,argv.data(),environ);
+    if(attrOk)posix_spawnattr_destroy(&attr);
+    if(rc){unlink(tmp);pm_session_error(w,"Projektordner-Dialog konnte nicht gestartet werden.");pm_project_restore_tools();return;}
+    g_projectDialog.pid=child;g_projectDialog.result=tmp;
+}
+static void pm_project_poll_dialog(){
+    if(!pm_project_dialog_busy())return;
+    int status=0;const pid_t done=waitpid(g_projectDialog.pid,&status,WNOHANG);
+    if(done==0 || (done<0 && errno==EINTR))return;
+    g_projectDialog.pid=-1;
+    std::ifstream in(g_projectDialog.result);std::string path;std::getline(in,path);
+    in.close();unlink(g_projectDialog.result.c_str());g_projectDialog.result.clear();
+    if(done>0 && WIFEXITED(status) && WEXITSTATUS(status)==0 && !path.empty()){
+        const std::filesystem::path dest(path);
+        if(pm_project::set_root(dest)){
+            // Orderly restart using the existing saved snapshot.
+            g_pendingSessionPath=(dest/"sessions").string();
+            return;
+        }
+        if(g_editor)pm_session_error(*g_editor,"Projektordner konnte nicht gespeichert werden.");
+    }else if(done<0 || !WIFEXITED(status) || (WEXITSTATUS(status)==0 || WEXITSTATUS(status)>2)){
+        if(g_editor)pm_session_error(*g_editor,"Projektordner-Dialog wurde unerwartet beendet.");
+    }
+    pm_project_restore_tools();
+}
+static void pm_project_stop_dialog(){
+    if(!pm_project_dialog_busy())return;
+    kill(-g_projectDialog.pid,SIGTERM);
+    int status=0;while(waitpid(g_projectDialog.pid,&status,0)<0 && errno==EINTR){}
+    g_projectDialog.pid=-1;
+    unlink(g_projectDialog.result.c_str());g_projectDialog.result.clear();
+}
 static void pm_session_switch(Window& w,const std::string& target){
     if(!pm_session_save_project(w))return;
     if(!g_sessionManager.backup_current()){
@@ -11766,13 +13635,14 @@ struct PMMediaJob {
     std::string filename;
     int percent=0, item=0, total=0;
     uint32_t lastRead=0;
-    bool canceled=false;
+    bool canceled=false,remoteRefresh=false;
     uint32_t cancelTick=0;
     std::vector<GstElement*> pausedPipelines;
 };
 static PMMediaJob g_mediaJob;
 static std::string g_mediaDoneNotice;
 static std::string g_mediaDoneTarget;
+static std::string g_mediaAutoSummary;
 static uint32_t g_mediaDoneUntil=0;
 static void pm_media_pause_decoders(){
     std::set<GstElement*> seen;
@@ -11903,14 +13773,18 @@ static void pm_draw_media_progress(Window& w){
 static void source_uvs_for_output(const Layer& layer,PmSourcePoint out[4]);
 static pm_proxy::Demand pm_proxy_layer_demand(Window* owner,Layer* l){
     pm_proxy::Demand maximum;
-    bool uncertain=l->canvasAspectPending || l->blobFxEnabled || l->influence.mode!=pm_influence::OFF || l->projectToAll;
+    bool uncertain=l->canvasAspectPending;
+    // ALL means future outputs as well, not an unknown current geometry.
+    // FX/influence do not change the quad or UV sampling demand. Re-run AUTO after changing output size or mapping.
     PmSourcePoint uv[4]; source_uvs_for_output(*l,uv);
     float tex[8]; for(int k=0;k<4;++k){tex[k*2]=uv[k].u;tex[k*2+1]=uv[k].v;}
     for(Window* out:g_windows){
         if(uncertain)break;
         if(out->isOverviewTool || out->isTimelineTool)continue;
         if(l->canvasMapped ? out->shareGroup!=owner->shareGroup : out!=owner)continue;
-        // Include disabled outputs and hidden layers: triggers may enable them later.
+        if(!out->outputEnabled || out->displayIdx<0 || out->displayIdx>=SDL_GetNumVideoDisplays())continue;
+        // Hidden *layers* may be triggered later; disabled outputs do not render.
+        // Re-run AUTO after enabling or changing a physical output.
         if(!out->sdl || out->width<=0 || out->height<=0){uncertain=true;break;}
         Vec2 mapped[4];
         if(l->canvasMapped){
@@ -11931,6 +13805,10 @@ static pm_proxy::Demand pm_proxy_layer_demand(Window* owner,Layer* l){
             }
             if(uncertain)break;
         }
+        if(!std::all_of(mapped,mapped+4,[](const Vec2& p){return std::isfinite(p.x)&&std::isfinite(p.y);})) {uncertain=true;break;}
+        float minX=mapped[0].x,maxX=minX,minY=mapped[0].y,maxY=minY;
+        for(const auto& p:mapped){minX=std::min(minX,p.x);maxX=std::max(maxX,p.x);minY=std::min(minY,p.y);maxY=std::max(maxY,p.y);}
+        if(maxX<=0 || maxY<=0 || minX>=out->width || minY>=out->height)continue;
         int dw=0,dh=0;SDL_GL_GetDrawableSize(out->sdl,&dw,&dh);
         if(dw<=0 || dh<=0){uncertain=true;break;}
         // Renderer uses w.width/height as its viewport; cover HiDPI too.
@@ -11957,13 +13835,15 @@ static std::string pm_proxy_geometry_snapshot(){
 }
 static void pm_media_advice_tick(){
     static uint32_t last=0;
-    if(!g_editMode){g_mediaAdvice.clear();g_mediaWarnings=0;last=0;return;}
+    if(!g_editMode){g_mediaAdvice.clear();g_mediaStatus.clear();g_mediaWarnings=0;last=0;return;}
     const uint32_t now=SDL_GetTicks();if(last && now-last<900u)return;last=now;
     struct Entry {pm_proxy::Demand demand;int w=0,h=0;bool uncertain=false;};
     std::map<std::string,Entry> entries;
+    std::set<GstElement*> activePipelines;
     for(Window* owner:g_windows){if(owner->isOverviewTool)continue;
         for(Layer* l:owner->layers){if(!pm_media_local_video(*l))continue;
             auto& e=entries[l->source];
+            activePipelines.insert(l->pipeline);
             const auto d=pm_proxy_layer_demand(owner,l);
             e.uncertain|=!d.valid;
             if(d.valid){e.demand.valid=true;e.demand.w=std::max(e.demand.w,d.w);e.demand.h=std::max(e.demand.h,d.h);}
@@ -11971,13 +13851,23 @@ static void pm_media_advice_tick(){
             if(f){e.w=f->width;e.h=f->height;}
         }
     }
-    g_mediaAdvice.clear();g_mediaWarnings=0;
+    g_mediaAdvice.clear();g_mediaStatus.clear();g_mediaWarnings=0;
     for(const auto& kv:entries){const auto& e=kv.second;
         const bool proxy=kv.first.find("/media-proxies/")!=std::string::npos || kv.first.find("/performance-proxies/")!=std::string::npos;
-        const auto a=pm_proxy::advice(e.w,e.h,e.demand,e.uncertain,proxy);
-        if(a==pm_proxy::Advice::None)continue;
-        const bool warn=a==pm_proxy::Advice::TooSmall || a==pm_proxy::Advice::Uncertain;
-        std::string detail=a==pm_proxy::Advice::TooSmall?"PROXY ZU KLEIN - AUTO NEU":a==pm_proxy::Advice::Uncertain?"PROXY PRUEFEN - GEOMETRIE UNKLAR":"AUTO EMPFOHLEN - WENIGER PIXEL";
+        bool compact=false;
+#if defined(__arm__) || defined(__aarch64__)
+        compact=activePipelines.size()>=2;
+#endif
+        const auto a=pm_proxy::advice(e.w,e.h,e.demand,e.uncertain,proxy,compact);
+        bool overBudget=false;
+#if defined(__arm__) || defined(__aarch64__)
+        if(pm_active_conversion_action()==PA_MEDIA_AUTO && activePipelines.size()>=2){
+            const int longLimit=activePipelines.size()>=3?640:1280,shortLimit=activePipelines.size()>=3?480:720;
+            overBudget=std::max(e.w,e.h)>longLimit || std::min(e.w,e.h)>shortLimit;
+        }
+#endif
+        const bool warn=overBudget || a==pm_proxy::Advice::TooSmall || a==pm_proxy::Advice::Uncertain;
+        std::string detail=overBudget?"AUTO: LEISTUNGSLIMIT NICHT ERREICHT":a==pm_proxy::Advice::TooSmall?"PROXY KLEINER ALS MAPPING - QUALITAET":a==pm_proxy::Advice::Uncertain?"PROXY PRUEFEN - GEOMETRIE UNKLAR":"AUTO EMPFOHLEN - WENIGER PIXEL";
         if(e.w>0 && e.h>0)detail+="  "+std::to_string(e.w)+"x"+std::to_string(e.h);
         std::string name=std::filesystem::path(kv.first).filename().string();
         if(proxy){ // generated names end in a cache hash; keep the source name readable
@@ -11987,24 +13877,30 @@ static void pm_media_advice_tick(){
                 if((hash.size()==16 || hash.size()==10) && hash.find_first_not_of("0123456789abcdef")==std::string::npos)name=name.substr(0,dash);
             }
         }
+        const std::string size=e.w>0 && e.h>0?std::to_string(e.w)+"x"+std::to_string(e.h):"WARTE AUF FRAME";
+        g_mediaStatus.push_back(name.substr(0,28));
+        g_mediaStatus.push_back(std::string(proxy?"PROXY ":"ORIGINAL ")+size+
+            (e.demand.valid?" / BEDARF "+std::to_string(int(std::ceil(e.demand.w)))+"x"+std::to_string(int(std::ceil(e.demand.h))):" / BEDARF UNKLAR"));
+        if(a==pm_proxy::Advice::None && !overBudget)continue;
         g_mediaAdvice.push_back({name,detail,warn});
         g_mediaWarnings+=int(warn);
     }
     std::stable_sort(g_mediaAdvice.begin(),g_mediaAdvice.end(),[](const PMMediaAdvice& a,const PMMediaAdvice& b){return a.warning && !b.warning;});
 }
-static bool pm_prepare_media_session(Window& w,const char* mode,const std::string& selected=""){
-    if(!g_editMode)return false; // never interrupt RUN with a dialog or encode
+static bool pm_prepare_media_session(Window& w,const char* mode,const std::string& selected="",bool refresh=false){
+    if(!g_editMode&&!refresh)return false; // never interrupt RUN with a dialog or encode
     if(g_mediaJob.pid>0)return false;
     pm_preview_cancel();
     for(Window* out:g_windows)for(Layer* l:out->layers)pm_preview_resume(*l,true);
     if(!g_sessionEnabled){pm_session_error(w,"SYSTEM > KONVERTIERUNG benoetigt eine normale Session.");return false;}
+    if(!pm_project::ready(g_sessionManager.project_root)){pm_session_error(w,"Projektordner nicht erreichbar.");return false;}
     // Profile selection is a potentially slow, explicit SESSION CHANGE.
     // Never start ffmpeg from a single accidental pie click.
     const PieAction requested=std::strcmp(mode,"auto")==0?PA_MEDIA_AUTO:
         std::strcmp(mode,"480")==0?PA_MEDIA_480:
         std::strcmp(mode,"720")==0?PA_MEDIA_720:PA_MEDIA_ORIGINAL;
     const PieAction current=pm_active_conversion_action();
-    if(current==requested && requested!=PA_MEDIA_AUTO){
+    if(!refresh&&current==requested && requested!=PA_MEDIA_AUTO){
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,"MOPPER · Konvertierung",
             "Dieses Profil ist fuer die aktive Session bereits gewaehlt.\n"
             "Es ist keine erneute Konvertierung noetig.",w.sdl);
@@ -12021,7 +13917,7 @@ static bool pm_prepare_media_session(Window& w,const char* mode,const std::strin
         "Originalvideos bleiben unveraendert und vorhandene\n"
         "Cache-Dateien werden wiederverwendet.";
     if(!selected.empty())prompt += "\n\nNur die ausgewaehlte Videoquelle (alle ihre Instanzen).";
-    if(requested==PA_MEDIA_AUTO)prompt += "\n\nAUTO: nach aktueller Mapping-Groesse, mit 25% Reserve.\nBei groesserem Mapping AUTO erneut ausfuehren.\nBitte waehrend der Vorbereitung nicht weiter editieren.";
+    if(requested==PA_MEDIA_AUTO)prompt += "\n\nAUTO: nach aktueller Mapping-Groesse, mit 25% Reserve.\nAuf ARM: mehrere Videos maximal 25 FPS; bei 2 max. 720P, ab 3 max. 480P.\nBei unklarer Geometrie gilt dann ebenfalls das Leistungslimit.\nBei groesserem Mapping AUTO erneut ausfuehren.\nBitte waehrend der Vorbereitung nicht weiter editieren.";
     const SDL_MessageBoxButtonData options[]={
         {0,0,"WECHSELN"},
         {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT|
@@ -12030,7 +13926,7 @@ static bool pm_prepare_media_session(Window& w,const char* mode,const std::strin
     const SDL_MessageBoxData dialog={SDL_MESSAGEBOX_INFORMATION,w.sdl,
         "MOPPER · Konvertierung",prompt.c_str(),2,options,nullptr};
     int pressed=1; // Escape/close/Error defaults to no change.
-    if(SDL_ShowMessageBox(&dialog,&pressed)!=0 || pressed!=0){
+    if(!refresh&&(SDL_ShowMessageBox(&dialog,&pressed)!=0 || pressed!=0)){
         fprintf(stderr,"[KONVERTIERUNG] Wechsel abgebrochen.\n");
         return false;
     }
@@ -12059,15 +13955,22 @@ static bool pm_prepare_media_session(Window& w,const char* mode,const std::strin
     }
     std::string sessionPath=g_sessionManager.current_path().string();
     std::string sessionName=g_sessionManager.active_name;
+    std::string projectDir=g_sessionManager.project_root.string();
     std::string scriptPath=script.string();
     std::string selectedMode(mode);
     std::string geometry=requested==PA_MEDIA_AUTO?pm_proxy_geometry_snapshot():"";
+    std::set<GstElement*> streams;
+    for(Window* o:g_windows)if(!o->isOverviewTool)for(Layer* l:o->layers)
+        if(pm_media_local_video(*l))streams.insert(l->pipeline);
+    std::string streamCount=std::to_string(streams.size());
     char* const argv[]={const_cast<char*>("python3"),const_cast<char*>(scriptPath.c_str()),
         const_cast<char*>("--session"),const_cast<char*>(sessionPath.c_str()),
+        const_cast<char*>("--project-dir"),const_cast<char*>(projectDir.c_str()),
         const_cast<char*>("--name"),const_cast<char*>(sessionName.c_str()),
         const_cast<char*>("--mode"),const_cast<char*>(selectedMode.c_str()),
         const_cast<char*>("--geometry"),const_cast<char*>(geometry.c_str()),
-        const_cast<char*>("--selected"),const_cast<char*>(selected.c_str()),nullptr};
+        const_cast<char*>("--selected"),const_cast<char*>(selected.c_str()),
+        const_cast<char*>("--streams"),const_cast<char*>(streamCount.c_str()),refresh?const_cast<char*>("--refresh"):nullptr,nullptr};
     extern char **environ;
     pid_t child=-1;
     posix_spawnattr_t attrs;
@@ -12084,7 +13987,7 @@ static bool pm_prepare_media_session(Window& w,const char* mode,const std::strin
         pm_session_error(w,"Konnte Medienoptimierer nicht starten (Python3 installieren).");
         return false;
     }
-    g_mediaJob.pid=child;
+    g_mediaJob.pid=child;g_mediaJob.remoteRefresh=refresh;
     g_mediaJob.canceled=false;g_mediaJob.cancelTick=0;
     pm_media_pause_decoders();
     g_mediaJob.mode=desired;
@@ -12096,18 +13999,42 @@ static bool pm_prepare_media_session(Window& w,const char* mode,const std::strin
     g_mediaJob.lastRead=0;
     g_mediaDoneNotice.clear();
     g_mediaDoneTarget.clear();
+    g_mediaAutoSummary.clear();
     g_mediaDoneUntil=0;
     fprintf(stderr,"[MEDIEN] Bereite Profil %s asynchron vor (PID %d). Log: %s\n",
             mode,int(child),g_mediaJob.logfile.c_str());
+    if(requested==PA_MEDIA_AUTO)fprintf(stderr,"[MEDIEN-AUTO] %zu Video-Pipelines; Geometrie: %s\n",streams.size(),geometry.c_str());
     // No blocking message box: editor displays live progress throughout.
     // After completion the existing automatic session-switch remains intact.
     return true;
+}
+static bool remote_conversion_busy(){return g_mediaJob.pid>0;}
+static std::string remote_conversion_json(){
+    std::ostringstream out;
+    out<<"{\"profile\":"<<pm_remote::json_escape(pm_active_conversion_label())
+       <<",\"busy\":"<<(remote_conversion_busy()?"true":"false")
+       <<",\"percent\":"<<g_mediaJob.percent<<",\"message\":"
+       <<pm_remote::json_escape(remote_conversion_busy()?g_mediaJob.phase:g_mediaDoneNotice)<<"}";
+    return out.str();
+}
+static void remote_conversion_start(){
+    if(remote_conversion_busy())return;
+    if(!g_remoteImportQueue.empty()||g_replacement.media||!g_sessionEnabled||!pm_project::ready(g_sessionManager.project_root)){g_mediaDoneNotice="Import/Session nicht bereit";return;}
+    const auto profile=pm_active_conversion_action();
+    if(profile==PA_MEDIA_ORIGINAL)return;
+    Window* w=g_editor?g_editor:(g_windows.empty()?nullptr:g_windows.front());
+    if(!w)return;
+    const char* mode=profile==PA_MEDIA_AUTO?"auto":profile==PA_MEDIA_480?"480":"720";
+    g_remoteConversionQuiet=true;
+    bool started=pm_prepare_media_session(*w,mode,"",true);
+    g_remoteConversionQuiet=false;
+    if(!started)g_mediaDoneNotice="Konvertierung konnte nicht gestartet werden";
 }
 static void pm_poll_media_job(){
     if(g_mediaJob.pid<=0){
         if(!g_mediaDoneTarget.empty() &&
            g_sessionManager.active_name==g_mediaDoneTarget){
-            g_mediaDoneNotice=std::string("NEUE SESSION AKTIV - ")+g_mediaJob.mode;
+            g_mediaDoneNotice=g_mediaAutoSummary.empty()?std::string("NEUE SESSION AKTIV - ")+g_mediaJob.mode:g_mediaAutoSummary;
             g_mediaDoneUntil=SDL_GetTicks()+7000u;
             g_mediaDoneTarget.clear();
         }
@@ -12133,6 +14060,8 @@ static void pm_poll_media_job(){
     while(std::getline(log,line)){
         constexpr const char* tag="MAPPER_OUTPUT_SESSION=";
         if(line.rfind(tag,0)==0)result=line.substr(std::strlen(tag));
+        constexpr const char* summaryTag="MAPPER_AUTO_SUMMARY=";
+        if(line.rfind(summaryTag,0)==0)g_mediaAutoSummary=line.substr(std::strlen(summaryTag));
     }
     fprintf(stderr,"[MEDIEN] Optimierung %s. Session=%s. Log: %s\n",
         success?"beendet":"FEHLER",result.c_str(),g_mediaJob.logfile.c_str());
@@ -12146,11 +14075,14 @@ static void pm_poll_media_job(){
     }
     if(result==g_sessionManager.active_name){
         fprintf(stderr,"[MEDIEN] Bereits aktive Session unveraendert.\n");
-        g_mediaDoneNotice="AKTUELLE SESSION IST BEREITS BEREIT";
+        g_mediaDoneNotice=g_mediaAutoSummary.empty()?"AKTUELLE SESSION IST BEREITS BEREIT":g_mediaAutoSummary;
         g_mediaDoneUntil=SDL_GetTicks()+6500u;
         return;
     }
+    g_remoteConversionQuiet=g_mediaJob.remoteRefresh;
     pm_session_switch(*w,result);
+    g_remoteConversionQuiet=false;
+    if(g_pendingSessionPath.empty()){g_mediaDoneNotice="SESSIONWECHSEL FEHLGESCHLAGEN";g_mediaDoneUntil=SDL_GetTicks()+8000u;return;}
     // Session switch is asynchronous; confirm in UI without asking the user
     // to manually restart MAPPER. The pending session gets loaded as before.
     g_mediaDoneTarget=result;
@@ -12179,6 +14111,34 @@ struct PMBlobPie {
     }
 };
 static PMBlobPie& pm_blob_pie(){static PMBlobPie p;return p;}
+static void pie_toggle_mode(Window& w,Layer* selected){
+    if(!w.pie.active || w.pie.stack.empty() || !pie_is_system_level(w,w.pie.stack.back()))return;
+    const bool submenu=w.pie.stack.size()>1;
+    const auto root=w.pie.root;
+    const float x=w.pie.cx,y=w.pie.cy;
+    g_pieSimple=!g_pieSimple;pm_save_pie_mode();
+    for(Window* out:g_windows)if(out && out!=&w && out->pie.active)pie_close(*out);
+    switch(root){
+        case PR_SYSTEM:pie_open_system_root(w,x,y);break;
+        case PR_ASSIGN_EMPTY:pie_open_background(w,x,y,true);break;
+        case PR_ASSIGN_MEDIA:
+        case PR_ASSIGN_SHADER:
+            if(selected){
+                const bool shader=root==PR_ASSIGN_SHADER;
+                pie_open_layer_items(w,x,y,shader?SHADER_ASSIGN_ITEMS:INFLUENCE_ITEMS,
+                    shader?pie_count(SHADER_ASSIGN_ITEMS):pie_count(INFLUENCE_ITEMS),selected);
+            }else pie_open_background(w,x,y,true);
+            break;
+        case PR_LAYER:pie_open_context(w,x,y,selected);break;
+        default:pie_open_background(w,x,y);break;
+    }
+    if(submenu){
+        if(g_pieSimple)pie_push_items(w,SIMPLE_SYSTEM_ITEMS,pie_count(SIMPLE_SYSTEM_ITEMS));
+        else pie_push_items(w,SYSTEM_ITEMS,pie_count(SYSTEM_ITEMS));
+    }
+    if(!g_editMode && !g_secretMode)SDL_ShowCursor(SDL_ENABLE);
+    fprintf(stderr,"[Pie] Modus: %s\n",g_pieSimple?"SIMPLE":"ADVANCED");
+}
 static void pie_execute(Window& w, PieAction a) {
     Layer* act=pie_current_layer(w);
     if(auto* c=pm_blob_action(a)){
@@ -12195,9 +14155,11 @@ static void pie_execute(Window& w, PieAction a) {
         return;
     }
     switch (a) {
+    case PA_PIE_MODE_TOGGLE:pie_toggle_mode(w,act);return;
     case PA_OPEN_CAMERA:
         pie_push_items(w,CAMERA_SOURCE_ITEMS,sizeof(CAMERA_SOURCE_ITEMS)/sizeof(CAMERA_SOURCE_ITEMS[0]));return;
     case PA_NEW_SOURCE:
+        if(g_pieSimple){pie_push_items(w,SIMPLE_SOURCE_ITEMS,pie_count(SIMPLE_SOURCE_ITEMS));return;}
         // Build a fresh menu each time: plugin installation can change during a session.
         w.sourcePieItems.assign(std::begin(ASSIGN_SOURCE_ITEMS),std::end(ASSIGN_SOURCE_ITEMS));
         if(pm_blob_source_available()){
@@ -12537,21 +14499,38 @@ static void pie_execute(Window& w, PieAction a) {
         return;
     }
     case PA_OPEN_FX: {
+        if(g_pieSimple){pie_push_items(w,SIMPLE_FX_ITEMS,pie_count(SIMPLE_FX_ITEMS));return;}
         w.sourcePieItems.assign(std::begin(FX_ITEMS),std::end(FX_ITEMS));
         if(!act || !pm_blob_fx_supported(*act) || pm_blob_plugin_path().empty())
             w.sourcePieItems.erase(std::remove_if(w.sourcePieItems.begin(),w.sourcePieItems.end(),
                 [](const PieItem& item){return item.action==PA_BLOB_FX_TOGGLE;}),w.sourcePieItems.end());
+        if(!act || !pm_depth_supported(*act) || !pm_depth_host::available())
+            w.sourcePieItems.erase(std::remove_if(w.sourcePieItems.begin(),w.sourcePieItems.end(),
+                [](const PieItem& item){return item.action==PA_OPEN_DEPTH;}),w.sourcePieItems.end());
         pie_push_items(w,w.sourcePieItems.data(),int(w.sourcePieItems.size()));return;
     }
+    case PA_OPEN_DEPTH:
+        pie_close(w);
+        if(act && pm_depth_supported(*act) && pm_depth_host::available()){
+            open_timeline_tool(act,w.displayIdx);
+            if(g_timelineTool){
+                auto& t=*g_timelineTool;t.toolTab=pm_tool_tabs::MAPPER;
+                t.timelineSourcesOpen=false;t.timelineSectionOpen=false;
+                t.toolGroups|=uint32_t(1)<<TG_FX;t.toolScroll=0;
+                timeline_resize_to_sections(t);
+            }
+        }
+        return;
     case PA_OPEN_BLEND:      pie_push_items(w, BLEND_ITEMS,   sizeof(BLEND_ITEMS)/sizeof(BLEND_ITEMS[0])); return;
     case PA_OPEN_LUMA:       pie_push_items(w, LUMA_ITEMS,    sizeof(LUMA_ITEMS)/sizeof(LUMA_ITEMS[0])); return;
     case PA_OPEN_PLAY:       pie_push_items(w, PLAY_ITEMS,    sizeof(PLAY_ITEMS)/sizeof(PLAY_ITEMS[0]));   return;
-    case PA_OPEN_LAYER:      pie_push_items(w,LAYER_ITEMS,int(sizeof(LAYER_ITEMS)/sizeof(LAYER_ITEMS[0]))-((act && g_editMode && pm_preview_video(*act))?0:1)); return;
+    case PA_OPEN_LAYER:      pie_push_items(w,g_pieSimple?SIMPLE_LAYER_ITEMS:LAYER_ITEMS,
+        (g_pieSimple?pie_count(SIMPLE_LAYER_ITEMS):pie_count(LAYER_ITEMS))-((act && g_editMode && pm_preview_video(*act))?0:1)); return;
     case PA_OPEN_TRIGGER:    pie_push_items(w, TRIGGER_ITEMS, sizeof(TRIGGER_ITEMS)/sizeof(TRIGGER_ITEMS[0])); return;
     case PA_OPEN_MIC_MODE:   pie_push_items(w, MIC_MODE_ITEMS, sizeof(MIC_MODE_ITEMS)/sizeof(MIC_MODE_ITEMS[0])); return;
-    case PA_OPEN_SYSTEM:     pie_push_items(w, SYSTEM_ITEMS, sizeof(SYSTEM_ITEMS)/sizeof(SYSTEM_ITEMS[0])); return;
-    case PA_REMOTE_TOGGLE:    pie_close(w);remote_toggle(w.sdl);return;
-    case PA_OPEN_MEDIA:      pie_push_items(w, MEDIA_ITEMS, sizeof(MEDIA_ITEMS)/sizeof(MEDIA_ITEMS[0])); return;
+    case PA_OPEN_SYSTEM:     pie_push_items(w,g_pieSimple?SIMPLE_SYSTEM_ITEMS:SYSTEM_ITEMS,g_pieSimple?pie_count(SIMPLE_SYSTEM_ITEMS):pie_count(SYSTEM_ITEMS)); return;
+    case PA_REMOTE_TOGGLE:    pie_close(w);remote_show_qr(w.sdl);return;
+    case PA_OPEN_MEDIA:      pie_push_items(w,g_pieSimple?SIMPLE_MEDIA_ITEMS:MEDIA_ITEMS,g_pieSimple?pie_count(SIMPLE_MEDIA_ITEMS):pie_count(MEDIA_ITEMS)); return;
     case PA_MEDIA_ADVICE:
         if(!g_editMode)return;
         pie_close(w);
@@ -12668,8 +14647,17 @@ static void pie_execute(Window& w, PieAction a) {
         else SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · Plugin","Plugin konnte nicht geladen werden.",w.sdl);
         return;
     }
+    case PA_PROJECT_FOLDER:
+        pie_close(w);pm_project_choose(w);return;
+    case PA_FPS_AUTO:case PA_FPS_30:case PA_FPS_60:case PA_FPS_OFF:{
+        const int mode=a==PA_FPS_AUTO?-1:a==PA_FPS_30?30:a==PA_FPS_60?60:0;
+        if(!pm_project::save_setting("fps-cap",std::to_string(mode))){pm_session_error(w,"FPS-Limit konnte nicht gespeichert werden.");return;}
+        g_fpsMode=mode;g_hostFpsCap=pm_project::effective_fps(mode);
+        fprintf(stderr,"[FPS] Limit: %d (0=OFF)\n",g_hostFpsCap);
+        pie_close(w);return;
+    }
     case PA_OPEN_SESSIONS:
-        pie_push_items(w,SESSION_ITEMS,sizeof(SESSION_ITEMS)/sizeof(SESSION_ITEMS[0]));return;
+        pie_push_items(w,g_pieSimple?SIMPLE_SESSION_ITEMS:SESSION_ITEMS,g_pieSimple?pie_count(SIMPLE_SESSION_ITEMS):pie_count(SESSION_ITEMS));return;
     case PA_SESSION_SAVE:
         pie_close(w);
         if(!g_sessionEnabled){pm_session_error(w,"Bei --state-file sind Sessions deaktiviert.");return;}
@@ -12922,6 +14910,7 @@ static void pie_execute(Window& w, PieAction a) {
         break;
     case PA_RESET:
         if (act) {
+            pm_depth_set(*act,depth::defaults());pm_depth_set_quality(*act,0,.35f);
             layer_default_corners(*act, w.width, w.height,
                                   w.activeLayer, (int)w.layers.size());
             if (act->frame.width > 0)
@@ -12943,7 +14932,7 @@ static void pie_execute(Window& w, PieAction a) {
             }
             act->flipX = act->flipY = false;
             act->mode = LM_SCALE;
-            act->brightness = 0; act->saturation = 0; act->invert = 0;
+            act->highlights=0; act->contrast = 0; act->brightness = 0; act->saturation = 0; act->invert = 0;
             act->fadeIn = 0; act->fadeOut = 0;
             act->playtimeMax = 0;
             act->maskInset = act->maskRound = act->maskSoft = 0;
@@ -12951,7 +14940,7 @@ static void pie_execute(Window& w, PieAction a) {
             act->espMask = 0;
             act->micEnabled = false;act->micSwitchMode=false;
             act->micSwitchOn=false;act->micSwitchFadeFrom=0.f;
-            act->triggerActive=false;act->fileTriggerActive=false;
+            act->triggerActive=false;act->fileTriggerActive=false;act->triggerWait=0;
             // Nach Reset: Layer sichtbar und abspielen (wie frisch geladen)
             act->visible = true;
             act->rate = 1.0;
@@ -12969,7 +14958,7 @@ static void pie_execute(Window& w, PieAction a) {
         if(!act || act->isShader){fprintf(stderr,"[MIC] Bitte Medien-Layer auswaehlen.\n");break;}
         act->micSwitchMode=(a==PA_MIC_MODE_SWITCH);
         act->micSwitchOn=false;act->micSwitchFadeFrom=0.f;
-        act->micSwitchStart=SDL_GetTicks();act->triggerActive=false;act->fileTriggerActive=false;
+        act->micSwitchStart=SDL_GetTicks();act->triggerActive=false;act->fileTriggerActive=false;act->triggerWait=0;
         if(act->micEnabled)act->visible=false;
         fprintf(stderr,"[MIC] '%s': Modus %s (MIC %s)\n",act->source.c_str(),
                 act->micSwitchMode?"SCHALTER":"IMPULS",act->micEnabled?"AN":"AUS");
@@ -12980,7 +14969,7 @@ static void pie_execute(Window& w, PieAction a) {
         if(!act || act->isShader){fprintf(stderr,"[MIC] Bitte Foto, Video oder Kamera-Layer auswaehlen.\n");break;}
         act->micEnabled=!act->micEnabled;act->micAbove=false;act->micLastEvent=0;
         act->micSwitchOn=false;act->micSwitchFadeFrom=0.f;
-        act->micSwitchStart=SDL_GetTicks();act->fileTriggerActive=false;
+        act->micSwitchStart=SDL_GetTicks();act->fileTriggerActive=false;act->triggerWait=0;
         if(act->micEnabled){
             if(timed_visual_source(*act) && act->playtimeMax<=0)
                 act->playtimeMax=5.0;
@@ -13014,11 +15003,55 @@ static void pie_execute(Window& w, PieAction a) {
 // A projector/editor window is the execution context (GL, selected media,
 // file pickers), never the separate control window.
 static void tool_dispatch(Window& tool,PieAction action){
+    if(action==PA_MESH_PREV||action==PA_MESH_NEXT||action==PA_MESH_GLOBAL||action==PA_MESH_MIC||action==PA_MESH_OTHERS||action==PA_MESH_DEFAULT){
+        if(g_serialLegacy)return;
+        auto r=g_meshRouting;
+        if(action==PA_MESH_PREV)r.instance=std::max(1,r.instance-1);
+        if(action==PA_MESH_NEXT)r.instance=std::min(pm_meshlink::instance_count,r.instance+1);
+        if(action==PA_MESH_GLOBAL)r.global=!r.global;
+        if(action==PA_MESH_MIC)r.mic=!r.mic;
+        if(action==PA_MESH_OTHERS)r.other_events=!r.other_events;
+        if(action==PA_MESH_DEFAULT)r.default_target=r.default_target==pm_meshlink::target_global?pm_meshlink::target_event:pm_meshlink::target_global;
+        if(!esp_save_routing(r))fprintf(stderr,"[ESP] Routing konnte nicht gespeichert werden.\n");
+        return;
+    }
+    if(action==PA_TOUCH_TOGGLE){if(pm_project::save_setting("touchscreen",g_touchEnabled?"0":"1"))g_touchEnabled=!g_touchEnabled;return;}
+    if(action==PA_REMOTE_TOGGLE){remote_toggle(tool.sdl);return;}
+    if(action==PA_REMOTE_QR){remote_show_qr(tool.sdl);return;}
+    if(action==PA_AUTOSTART_TOGGLE){
+        const bool desired=!pm_autostart_enabled();
+        pm_set_autostart(desired);
+        if(pm_autostart_enabled()!=desired)
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · AUTOSTART","Autostart konnte nicht geändert werden.",tool.sdl);
+        return;
+    }
+    if(action==PA_SHUTDOWN_CONFIRM_YES || action==PA_SHUTDOWN_CANCEL){
+        const int minutes=action==PA_SHUTDOWN_CANCEL?0:std::clamp(tool.toolPendingShutdown,0,600);
+        if(!pm_shutdown::save_minutes(minutes)){
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · SHUTDOWN","Abschaltzeit konnte nicht gespeichert werden.",tool.sdl);
+            return;
+        }
+        g_shutdownConfiguredMinutes=minutes;
+        g_shutdownTimer.arm_minutes(minutes);
+        tool.toolPendingShutdown=minutes;
+        pm_shutdown_status_update();
+        return;
+    }
+    if(action==PA_HELP){
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,"MOPPER · HILFE",
+            "E · EDIT / RUN\nO · Übersicht / Ausgänge\nF · Vollbild\nTAB · Nächste Quelle\n"
+            "V · Sichtbarkeit\nSPACE · Pause\n1–4 · Ecke wählen\nPfeile · Ecke verschieben\n"
+            "Rechtsklick · Pie-Menü\nX · Testbild\nF7 · ESP erneut verbinden\n"
+            "T · Triggerpunkte\nP · Parameter\nM · Malmodus\n"
+            "H · Vollständige Tastaturhilfe im Projektionsfenster\nESC · Menü schließen / Beenden",tool.sdl);
+        return;
+    }
     if(!g_editor)return;
     Window& editor=*g_editor;
     Layer* l=timeline_layer(tool);
     if(auto* c=pm_blob_action(action)){if(l && pm_blob_active(*l) && c->toggle()){pm_blob_set(*l,*c,1.-pm_blob_value(*l,*c));save_state(g_statePath,true);}return;}
     if(action==PA_NEW_TESTBILD){toggle_global_test_pattern();return;}
+    if(action==PA_REPLACE_VIDEO){if(l)replacement_choose(*l);return;}
     if(action==PA_EDIT_IP_CAMERA){if(l)pm_edit_ip_camera(*l);return;}
     if(action==PA_MAPPING_STILL){if(l)pm_preview_toggle(*l);return;}
     if(action==PA_MEDIA_SELECTED){
@@ -13158,16 +15191,10 @@ static void tool_dispatch(Window& tool,PieAction action){
     if(action==PA_PLUGIN_ONLINE){
         pm_run_plugin_manager("online");return;
     }
-    if(action==PA_REMOTE_TOGGLE){remote_toggle(tool.sdl);return;}
-    if(action==PA_SHUTDOWN_CONFIRM_YES){
-        g_pendingShutdownMinutes=tool.toolPendingShutdown;
-    }
     // Direct buttons only; never leave a legacy floating pie open.
     SDL_GL_MakeCurrent(editor.sdl,editor.gl);
     pie_execute(editor,action);
     pie_close(editor);
-    if(action==PA_SHUTDOWN_CONFIRM_YES || action==PA_SHUTDOWN_CANCEL)
-        tool.toolPendingShutdown=g_shutdownConfiguredMinutes;
 }
 
 // ----- Fullscreen-Button -----------------------------------------------------
@@ -13259,6 +15286,8 @@ static void ensure_window_shader(Window& w) {
     w.uTexV       = gl_GetUniformLocation(w.program, "uTexV");
     w.uIsYUV      = gl_GetUniformLocation(w.program, "uIsYUV");
     w.uBrightness = gl_GetUniformLocation(w.program, "uBrightness");
+    w.uContrast = gl_GetUniformLocation(w.program, "uContrast");
+    w.uHighlights = gl_GetUniformLocation(w.program, "uHighlights");
     w.uSaturation = gl_GetUniformLocation(w.program, "uSaturation");
     w.uInvert     = gl_GetUniformLocation(w.program, "uInvert");
     w.uAlpha      = gl_GetUniformLocation(w.program, "uAlpha");
@@ -13289,8 +15318,9 @@ static void ensure_window_shader(Window& w) {
 }
 
 static double compute_fade_alpha(const Layer& l) {
+    if(l.triggerWait)return 0.;
     if(!g_editMode && l.fileTriggerActive){
-        const double seconds=pm_playback_timing::elapsed(SDL_GetTicks(),l.fileTriggerStarted);
+        const double seconds=pm_playback_timing::elapsed(layer_playback_tick(l,SDL_GetTicks()),l.fileTriggerStarted);
         const double length=l.fileTriggerDuration>0.001?l.fileTriggerDuration:
             pm_playback_timing::segment_length(l.playtimeStart,l.playtimeMax,l.currentDur);
         const double clipAlpha=pm_playback_timing::fade_alpha(
@@ -13301,8 +15331,10 @@ static double compute_fade_alpha(const Layer& l) {
     }
     if(l.micEnabled && l.micSwitchMode && !g_editMode)
         return layer_mic_switch_alpha(l,SDL_GetTicks());
-    if(l.triggerActive && timed_visual_source(l))
-        return pm_trigger::alpha(SDL_GetTicks(),l.triggerStarted,l.playtimeMax,l.fadeIn,l.fadeOut);
+    if(timed_visual_source(l)){
+        if(l.triggerActive)return pm_fade::envelope(tl_live_position(l),tl_live_duration(l),l.fadeIn,l.fadeOut);
+        return 1.; // a repeating ID clock is not an automatic opacity loop
+    }
     double segStart = l.playtimeStart;
     double segEnd = (l.playtimeMax > 0) ? l.playtimeMax : l.currentDur;
     double segLen = segEnd - segStart;
@@ -13319,8 +15351,8 @@ static float layer_blur_amount(const Layer& l) {
     if(l.blurStart<=0.001 && l.blurEnd<=0.001)return power;
     double duration=0.0,position=0.0;
     if(l.triggerActive && timed_visual_source(l)){
-        duration=l.playtimeMax;
-        position=double(SDL_GetTicks()-l.triggerStarted)/1000.0;
+        duration=tl_live_duration(l);
+        position=tl_live_position(l);
     }else if(l.currentDur>0.01 && !timed_visual_source(l)){
         const double end=l.playtimeMax>l.playtimeStart ? l.playtimeMax:l.currentDur;
         duration=end-l.playtimeStart;
@@ -13846,6 +15878,7 @@ static void ensure_mask_overlay_texture(ShaderModule& m) {
 // Preview only; no cursor graphics are sent in presentation mode.
 static void draw_paint_cursor(Window& w,const ShaderModule& m,float mx,float my,
                               const Layer* projected,const CanvasBox* overviewBox=nullptr){
+    if(g_remoteEditCursorSuppressed)return;
     const float col[4][3]={{1.f,1.f,1.f},{.30f,1.f,.30f},{1.f,.37f,.28f},{.36f,.62f,1.f}};
     const float* color=col[w.paintColor];
     float u=0,v=0;
@@ -13979,7 +16012,7 @@ static bool overview_draw_live_texture(Window& editor, const CanvasBox& b) {
         gl_UseProgram(editor.program);
         gl_Uniform1i(editor.uTex,0);
         gl_Uniform1f(editor.uIsYUV,0.f);
-        gl_Uniform1f(editor.uBrightness,0.f);
+        gl_Uniform1f(editor.uBrightness,0.f);gl_Uniform1f(editor.uContrast,0.f);gl_Uniform1f(editor.uHighlights,0.f);
         gl_Uniform1f(editor.uSaturation,0.f);
         gl_Uniform1f(editor.uInvert,0.f);
         gl_Uniform1f(editor.uAlpha,1.f);
@@ -14182,6 +16215,7 @@ static void canvas_media_sync_group(Window& owner,Layer& chosen){
             l->canvasLocked=chosen.canvasLocked;
             for(int k=0;k<4;k++)l->canvasCorners[k]=chosen.canvasCorners[k];
         }
+    canvas_media_refresh_all_local();
 }
 static void canvas_media_propagate_group(const Layer& chosen){
     if(!chosen.sourceGroup)return;
@@ -14715,6 +16749,21 @@ static void place_new_projection_crop(Window& out) {
     l->sourceUV[3]=(oy+(mine.y+mine.h-y0)*scale)/g_canvasH;
     constrain_source_crop(*l);
 }
+// Reset only the selected viewport. Same default desktop geometry as a new
+// output, not a full-canvas stretch. Do not touch warp or other projectors.
+static bool reset_projection_crop(Window& out){
+    if(out.projectionLocked || !out.outputEnabled)return false;
+    const int count=SDL_GetNumVideoDisplays();
+    if(out.displayIdx<0 || out.displayIdx>=count)return false;
+    Layer* crop=projection_layer(out);
+    if(!crop)return false;
+    layout_capture_undo();
+    crop->sourceRotationDeg=0.f;
+    place_new_projection_crop(out);
+    canvas_media_refresh_all_local();
+    save_state(g_statePath,true);
+    return true;
+}
 static Vec2 overview_corner(const Layer& l,const CanvasBox& b,int idx) {
     PmSourcePoint pt=rotated_source_corner(l,idx);
     return {b.x+pt.u*b.w,b.y+pt.v*b.h};
@@ -14775,12 +16824,14 @@ static std::vector<OverviewDisplay> overview_displays(const Window& editor) {
         if(bounds[d].w<=0 || bounds[d].h<=0)continue;
         OverviewDisplay slot;
         slot.display=d;slot.active=display_active(d);
-        // Prefer actual output over editor when both happen to be present.
+        // Same priority as physical reconciliation: editor owns its display,
+        // then active output, then first parked record. Never edit a hidden
+        // duplicate instead of the real display.
         for(Window* out:g_windows)if(!out->isOverviewTool && out->displayIdx==d){
             Layer* crop=projection_layer(*out);
             if(!crop)continue;
-            if(!slot.output || (out->isEditor && out->editorProjection) ||
-               (!out->isEditor && !(slot.output->isEditor && slot.output->editorProjection))){
+            if(!slot.output || (out->isEditor && !slot.output->isEditor) ||
+               (!slot.output->isEditor && out->outputEnabled && !slot.output->outputEnabled)){
                 slot.output=out;slot.crop=crop;
             }
         }
@@ -14909,7 +16960,7 @@ static Rect overview_preview_rect(const Window& w){
     const auto ui=overview_ui_layout(w);
     return {ui.footer.x+192.f,ui.footer.y+6.f,125.f,24.f};
 }
-static Rect overview_warp_reset_rect(const Window& w){
+static Rect overview_reset_rect(const Window& w){
     const auto ui=overview_ui_layout(w);
     return {ui.right.x+10.f,ui.right.y+154.f,ui.right.w-20.f,26.f};
 }
@@ -15031,10 +17082,8 @@ static void overview_draw_panel_ui(Window& w){
         std::snprintf(line,sizeof(line),"B %.0f  H %.0f",(uv[2]-uv[0])*g_canvasW,(uv[3]-uv[1])*g_canvasH);
         draw_text(ui.right.x+11.f,ui.right.y+86.f,1.10f,line);
         glColor4f(.60f,.77f,.79f,1.f);
-        draw_text(ui.right.x+11.f,ui.right.y+125.f,.98f,"Ausschnitt verschieben");
-        draw_text(ui.right.x+11.f,ui.right.y+145.f,.98f,"Ecken: Groesse");
-        draw_text(ui.right.x+11.f,ui.right.y+165.f,.98f,"SHIFT: frei skalieren");
-        draw_text(ui.right.x+11.f,ui.right.y+185.f,.98f,"Rad: Groesse");
+        draw_text(ui.right.x+11.f,ui.right.y+113.f,.92f,"Ziehen: Position / Ecken: Groesse");
+        draw_text(ui.right.x+11.f,ui.right.y+132.f,.92f,"SHIFT: frei / Rad: Groesse");
     }else if(w.overviewMode==1){
         std::snprintf(line,sizeof(line),"%s",SDL_GetDisplayName(selected->display)?SDL_GetDisplayName(selected->display):"SDL-Display");
         draw_text(ui.right.x+11.f,ui.right.y+61.f,1.0f,line);
@@ -15049,15 +17098,20 @@ static void overview_draw_panel_ui(Window& w){
         draw_text(ui.right.x+11.f,ui.right.y+61.f,1.04f,"WARP: Ecken frei ziehen");
         draw_text(ui.right.x+11.f,ui.right.y+85.f,.98f,"Grauer Rahmen: Ausschnitt");
         draw_text(ui.right.x+11.f,ui.right.y+107.f,.98f,"Tuerkis: Ausgabe-Korrektur");
-        const Rect reset=overview_warp_reset_rect(w);
-        overview_ui_rect(reset,.12f,.24f,.27f,.99f);
-        overview_ui_outline(reset,.24f,.58f,.59f);
-        glColor4f(.94f,1.f,1.f,1.f);draw_text(reset.x+11.f,reset.y+8.f,1.05f,"WARP ZURUECKSETZEN");
+
     }else{
         draw_text(ui.right.x+11.f,ui.right.y+61.f,1.01f,"Quelle im Canvas waehlen");
         draw_text(ui.right.x+11.f,ui.right.y+91.f,.98f,"Klick: Medium bearbeiten");
     }
     if(w.overviewMode==0 || w.overviewMode==2){
+        // Both views have a reset in the same place; only the selected
+        // geometry changes. Locked outputs visibly disable it.
+        const Rect reset=overview_reset_rect(w);
+        const bool canReset=crop && !selected->output->projectionLocked && selected->active;
+        overview_ui_rect(reset,canReset?.12f:.08f,canReset?.24f:.13f,canReset?.27f:.15f,.99f);
+        overview_ui_outline(reset,canReset?.24f:.16f,canReset?.58f:.24f,canReset?.59f:.27f);
+        glColor4f(canReset?.94f:.48f,canReset?1.f:.55f,canReset?1.f:.57f,1.f);
+        draw_text(reset.x+11.f,reset.y+8.f,1.05f,w.overviewMode==0?"AUSSCHNITT RESET":"WARP ZURUECKSETZEN");
         // Output-local mask, NOT the image mask of an individual source.
         Window* out=selected->output;
         glColor4f(.46f,.83f,.79f,1.f);
@@ -15136,7 +17190,12 @@ static bool overview_ui_mouse_down(Window& w,float mx,float my){
                 }
             }
         }
-        if(w.overviewMode==2 && point_in_rect(mx,my,overview_warp_reset_rect(w)))overview_warp_reset(w);
+        if((w.overviewMode==0 || w.overviewMode==2) && point_in_rect(mx,my,overview_reset_rect(w))){
+            if(Window* out=projection_by_id(w.overviewSelectedId);out && out->outputEnabled && !out->projectionLocked){
+                if(w.overviewMode==0)reset_projection_crop(*out);
+                else overview_warp_reset(w);
+            }
+        }
         else if(point_in_rect(mx,my,overview_lock_ui_rect(w))){
             if(Window* out=projection_by_id(w.overviewSelectedId)){
                 out->projectionLocked=!out->projectionLocked;save_state(g_statePath,true);
@@ -15433,7 +17492,7 @@ static void overview_draw(Window& w) {
             glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
             gl_UseProgram(w.program);
             gl_Uniform1i(w.uTex,0);gl_Uniform1i(w.uTexU,1);gl_Uniform1i(w.uTexV,2);
-            gl_Uniform1f(w.uBrightness,0.f);gl_Uniform1f(w.uSaturation,0.f);
+            gl_Uniform1f(w.uBrightness,0.f);gl_Uniform1f(w.uContrast,0.f);gl_Uniform1f(w.uHighlights,0.f);gl_Uniform1f(w.uSaturation,0.f);
             gl_Uniform1f(w.uInvert,0.f);gl_Uniform1f(w.uAlpha,.80f);
             gl_Uniform1f(w.uBlur,0.f);
             gl_Uniform1f(w.uLumaMode,0.f);
@@ -15842,6 +17901,31 @@ static void ui_hint_pill(const Window& w,float anchorX,float anchorY,const char*
     ui::rrect_stroke(x,y,W,H,H*.5f,1.f,ui::LINE);
     ui_text(x+11.f,ui_text_y(y,H,scale),scale,ui::TEXT,text,.5f);
 }
+// Only show after a click which was actually blocked by the projector lock.
+// Follow the cursor for a short time and keep both lines inside the output.
+static void draw_projection_lock_warning(const Window& w){
+    if(!w.projectionLocked || !w.projectionLockWarning || w.pie.active ||
+       uint32_t(SDL_GetTicks()-w.projectionLockWarningTick)>=2500u ||
+       w.width<=12 || w.height<=12)return;
+    const char* title="FLÄCHE GESPERRT";
+    const char* detail="DISPLAYMENÜ (O): AUSSCHNITT ENTSPERREN";
+    const float titleScale=1.12f,detailScale=.92f;
+    const float W=24.f+std::max(ui_text_width(titleScale,title,.5f),ui_text_width(detailScale,detail,.5f));
+    const float H=43.f;
+    const float factor=std::min({pm_window_ui_scale(w),(w.width-10.f)/W,(w.height-10.f)/H});
+    const float sw=W*factor,sh=H*factor,gap=18.f*factor;
+    const float mx=float(w.mouseX),my=float(w.mouseY);
+    const float x=std::clamp(mx+gap+sw<=w.width-5.f?mx+gap:mx-gap-sw,5.f,std::max(5.f,w.width-sw-5.f));
+    const float y=std::clamp(my+gap+sh<=w.height-5.f?my+gap:my-gap-sh,5.f,std::max(5.f,w.height-sh-5.f));
+    glDisable(GL_TEXTURE_2D);gl_UseProgram(0);glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    const ui::Col amber{1.f,.68f,.27f,1.f};
+    PMUiAround transform(x,y,factor);
+    ui::rrect(x,y,W,H,7.f,ui::with_alpha(ui::BG,.96f));
+    ui::rrect_stroke(x,y,W,H,7.f,1.f,amber);
+    ui_text(x+12.f,ui_text_y(y+2.f,20.f,titleScale),titleScale,amber,title,.5f);
+    ui_text(x+12.f,ui_text_y(y+22.f,17.f,detailScale),detailScale,ui::TEXT,detail,.5f);
+}
 // Masken-Griff: Marke mit "Rahmen im Rahmen". Ziehen entlang der Diagonale =
 // Rand, quer dazu = Rundung, mit SHIFT = weiche Kante (Bedienung unveraendert).
 static void draw_mask_badge(const Window& w,const Layer& l,int layerIndex,Vec2 hp,const float col[3]){
@@ -15943,7 +18027,7 @@ static Layer* media_fullformat_hit(Window& output,float mx,float my){
         Layer* chosen=output.externalMedia;
         if(!chosen && output.activeLayer>=0 && output.activeLayer<(int)output.layers.size())
             chosen=output.layers[output.activeLayer];
-        if(layer!=chosen)return;
+        if(layer!=chosen || !g_editorSelectedGroup || layer->sourceGroup!=g_editorSelectedGroup)return;
         if(layer->canvasMapped && !groups.insert(layer->sourceGroup).second)return;
         Vec2 icon;
         if(media_fullformat_pos(output,*layer,icon) && std::hypot(icon.x-mx,icon.y-my)<14.f*pm_window_ui_scale(output))
@@ -15963,7 +18047,7 @@ static void draw_media_fullformat_buttons(Window& output){
         Layer* chosen=output.externalMedia;
         if(!chosen && output.activeLayer>=0 && output.activeLayer<(int)output.layers.size())
             chosen=output.layers[output.activeLayer];
-        if(layer!=chosen)return;
+        if(layer!=chosen || !g_editorSelectedGroup || layer->sourceGroup!=g_editorSelectedGroup)return;
         if(layer->canvasMapped && !groups.insert(layer->sourceGroup).second)return;
         Vec2 pos;
         if(!media_fullformat_pos(output,*layer,pos))return;
@@ -16320,6 +18404,152 @@ static bool pm_fx_blur_prepare(Window& w,const Layer& l,const pm_fx::Plan& plan,
     gl_Uniform1f(w.uBlurCached,1.f);g_fxCounters.estimatedOutput+=uint64_t(plan.visible);
     return true;
 }
+static void pm_draw_esp_traffic(Window& w,float y){
+    if(g_pieSimple || !g_editMode || !w.isEditor || w.isOverviewTool || w.isTimelineTool)return;
+    pm_esp::Traffic traffic;
+    {std::lock_guard<std::mutex> lk(g_espMtx);traffic=g_espTraffic;}
+    const bool ready=g_bridgeReady.load();
+    const float scale=pm_window_ui_scale(w);
+    const float x=10.f,W=178.f;
+    const float baseH=80.f;
+    const float available=(w.height-20.f)/scale-y;
+    if(available<baseH || (x+W)*scale>w.width)return;
+    const unsigned shown=std::min({traffic.count,5u,unsigned((available-baseH)/14.f)});
+    const float h=baseH+shown*14.f;
+    gl_UseProgram(0);glDisable(GL_TEXTURE_2D);glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    auto panel=[](float x0,float y0,float x1,float y1){
+        glBegin(GL_QUADS);glVertex2f(x0,y0);glVertex2f(x1,y0);glVertex2f(x1,y1);glVertex2f(x0,y1);glEnd();
+    };
+    glColor4f(.025f,.045f,.065f,.84f);
+    panel(x,y,x+W,y+h);
+    glColor4f(ready?.25f:.85f,ready?.90f:.55f,.65f,1.f);
+    char title[48];
+    if(g_serialLegacy)snprintf(title,sizeof(title),"ESP-NOW %s",ready?"D1 OK":"OFF");
+    else snprintf(title,sizeof(title),"MOPPER %d / %s",g_meshRouting.instance,ready?"USB OK":g_serialConnected.load()?"USB ...":"USB OFF");
+    draw_text(x+6,y+4,1.25f,title);
+    char row[96];
+    const uint32_t now=SDL_GetTicks();
+    // Latest IDs remain visible even if the opposite direction floods the history.
+    // The short highlight is visual feedback only, never a radio acknowledgement.
+    auto badge=[&](float bx,const pm_esp::Event& e,bool rx){
+        const bool active=e.id>0;
+        const bool flash=active && now-e.tick<650u;
+        const bool error=active && e.kind==pm_esp::Kind::TxError;
+        const float r=error?1.f:rx?.25f:.42f;
+        const float g=error?.5f:rx?1.f:.78f;
+        const float b=error?.36f:rx?.65f:1.f;
+        glColor4f(r,g,b,flash?.25f:.07f);
+        panel(bx,y+18.f,bx+81.f,y+60.f);
+        glColor4f(active?(flash?1.f:r):.47f,active?(flash?1.f:g):.56f,active?(flash?1.f:b):.60f,1.f);
+        if(active)snprintf(row,sizeof(row),"%s %02d",rx?"RX":"TX",e.id);
+        else snprintf(row,sizeof(row),"%s --",rx?"RX":"TX");
+        draw_text(bx+4.f,y+22.f,2.1f,row);
+        if(active){
+            const char* status=rx?"":error?"ERR":e.kind==pm_esp::Kind::TxPending?"WAIT":e.kind==pm_esp::Kind::TxQueued?"QUEUE":"USB";
+            if(e.function>=0)snprintf(row,sizeof(row),"FN %d %s",e.function,status);
+            else if(rx)snprintf(row,sizeof(row),"V %d",e.value);
+            else snprintf(row,sizeof(row),"%s",status);
+            draw_text(bx+4.f,y+45.f,std::min(1.05f,73.f/std::max(1.f,text_width(1.f,row))),row);
+        }
+    };
+    badge(x+6.f,traffic.lastRx,true);
+    badge(x+91.f,traffic.lastTx,false);
+    snprintf(row,sizeof(row),"RX %llu  TX %llu  ERR %llu",
+        (unsigned long long)traffic.rx,(unsigned long long)traffic.tx,(unsigned long long)traffic.errors);
+    glColor4f(.73f,.86f,.88f,1.f);
+    draw_text(x+6,y+64,std::min(1.05f,(W-12.f)/std::max(1.f,text_width(1.f,row))),row);
+    for(unsigned i=0;i<shown;++i){
+        const auto e=traffic.recent(i);
+        const bool flash=now-e.tick<450u;
+        if(e.kind==pm_esp::Kind::Rx){
+            glColor4f(flash?1.f:.25f,1.f,flash?1.f:.65f,1.f);
+            if(e.function>=0)snprintf(row,sizeof(row),"RX ID %02d FN %d",e.id,e.function);
+            else snprintf(row,sizeof(row),"RX  ID %02d  V %d",e.id,e.value);
+        }else if(e.kind==pm_esp::Kind::TxQueued){
+            glColor4f(flash?1.f:.42f,.78f,1.f,1.f);
+            snprintf(row,sizeof(row),"TX  ID %02d  QUEUED",e.id);
+        }else if(e.kind==pm_esp::Kind::TxUsb){
+            glColor4f(flash?1.f:.42f,.78f,1.f,1.f);
+            snprintf(row,sizeof(row),"TX ID %02d FN %d USB",e.id,e.function);
+        }else if(e.kind==pm_esp::Kind::TxPending){
+            glColor4f(.85f,.78f,.40f,1.f);
+            snprintf(row,sizeof(row),"TX  ID %02d  WARTET",e.id);
+        }else{
+            glColor4f(1.f,.50f,.36f,1.f);
+            snprintf(row,sizeof(row),"TX  ID %02d  FEHLER",e.id);
+        }
+        draw_text(x+6,y+baseH+i*14.f,1.1f,row);
+    }
+}
+// Editor-only geometry overlay: selected sources always have a frame;
+// inactive sources only when their picture is absent (hidden, waiting, faded).
+// Dark underlay makes the thin inactive outline readable on any background.
+static bool editor_source_needs_frame(const Layer& l,bool selected){
+    return selected || !l.visible || !l.tex || l.awaitFrame || compute_fade_alpha(l)<=.001;
+}
+static void draw_editor_source_outline(const Vec2 pts[4],bool selected,const float col[3]){
+    if(!selected){
+        glColor4f(.025f,.035f,.045f,.78f);
+        glLineWidth(2.f);
+        glBegin(GL_LINE_LOOP);for(int i=0;i<4;++i)glVertex2f(pts[i].x,pts[i].y);glEnd();
+    }
+    glColor4f(selected?col[0]:.77f,selected?col[1]:.83f,selected?col[2]:.87f,
+              selected?.95f:.82f);
+    glLineWidth(selected?2.f:1.f);
+    glBegin(GL_LINE_LOOP);for(int i=0;i<4;++i)glVertex2f(pts[i].x,pts[i].y);glEnd();
+}
+
+static void draw_editor_source_frames(Window& w){
+    if(!g_editMode)return;
+    glDisable(GL_TEXTURE_2D);
+    glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    // Prefer local records. Draw shared media once per logical group, even
+    // when its decoder lives on another output.
+    std::set<uint64_t> seen;
+    for(Layer* local:w.layers)if(local->canvasMapped && renderable_editor_layer(w,local))
+        seen.insert(local->sourceGroup);
+    Layer* selected=w.externalMedia;
+    if(!selected && w.activeLayer>=0 && w.activeLayer<int(w.layers.size()))
+        selected=w.layers[w.activeLayer];
+    if(selected && (!g_editorSelectedGroup || selected->sourceGroup!=g_editorSelectedGroup))selected=nullptr;
+
+    struct Frame { Vec2 pts[4]; bool selected; const float* color; bool external; };
+    std::vector<Frame> frames;
+    static const float externalColor[3]={1.f,.93f,.37f};
+    for(size_t li=0;li<w.layers.size();++li){
+        Layer* l=w.layers[li];
+        if(!renderable_editor_layer(w,l))continue;
+        const bool active=l==selected;
+        if(!editor_source_needs_frame(*l,active))continue;
+        Frame frame{{},active,g_layerColors[li%8],false};
+        for(int i=0;i<4;++i)frame.pts[i]=l->corners[i];
+        frames.push_back(frame);
+    }
+    for(Window* owner:g_windows)if(owner!=&w && !owner->isOverviewTool && owner->shareGroup==w.shareGroup)
+        for(Layer* shared:owner->layers){
+            if(!shared->canvasMapped || seen.count(shared->sourceGroup))continue;
+            const bool active=shared==selected;
+            if(!editor_source_needs_frame(*shared,active)){
+                seen.insert(shared->sourceGroup);continue;
+            }
+            Frame frame{{},active,externalColor,true};
+            if(!canvas_media_screen_corners(w,*shared,frame.pts))continue;
+            seen.insert(shared->sourceGroup);
+            frames.push_back(frame);
+        }
+    // Render the selected frame last so inactive outlines cannot obscure it.
+    for(bool active:{false,true})for(const auto& frame:frames){
+        if(frame.selected!=active)continue;
+        draw_editor_source_outline(frame.pts,frame.selected,frame.color);
+        if(frame.external && frame.selected)for(const auto& pt:frame.pts){
+            glBegin(GL_QUADS);
+            glVertex2f(pt.x-9,pt.y-9);glVertex2f(pt.x+9,pt.y-9);
+            glVertex2f(pt.x+9,pt.y+9);glVertex2f(pt.x-9,pt.y+9);glEnd();
+        }
+    }
+    glLineWidth(1.f);
+}
+
 static void render_window(Window& w, int windowIndex, int windowCount) {
     int dw=0,dh=0;SDL_GL_GetDrawableSize(w.sdl,&dw,&dh);
     glViewport(0,0,w.isOverviewTool?dw:w.width,w.isOverviewTool?dh:w.height);
@@ -16348,7 +18578,8 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
             glMatrixMode(GL_PROJECTION);glLoadIdentity();glOrtho(0,w.width,w.height,0,-1,1);
             glMatrixMode(GL_MODELVIEW);glLoadIdentity();PMUiScope ui(w,true);draw_exit_confirm(w);
         }
-        return; // raw output, no mapping, edge blending or overlays
+        if(g_remote.enabled){glMatrixMode(GL_PROJECTION);glLoadIdentity();glOrtho(0,w.width,w.height,0,-1,1);glMatrixMode(GL_MODELVIEW);glLoadIdentity();draw_run_flashlight(w,true);}
+        return; // raw output, no mapping or edge blending
     }
     ensure_window_shader(w);
     for(auto it=w.fxBlurTargets.begin();it!=w.fxBlurTargets.end();){
@@ -16361,6 +18592,7 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
         glDisable(GL_TEXTURE_2D);
         if(g_editMode){glColor4f(.7f,.8f,.8f,1.f);
             draw_text(16,20,1.5f*pm_window_ui_scale(w),"PROJEKTION AUS  |  O: UEBERSICHT");
+            {PMUiAround ui(0,0,pm_window_ui_scale(w));pm_draw_esp_traffic(w,48.f);}
             if(w.hasMouse)draw_crosshair(w);}
         return;
     }
@@ -16425,7 +18657,7 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
         if (l.awaitFrame) continue;   // getriggert, aber noch kein frischer Frame -> kein Aufblitzen
         // MULTIPLY/SCREEN bypass alpha in the legacy pipeline. A keyed
         // layer must use alpha blending to preserve transparent pixels.
-        set_blend(l.lumaMode && (l.blend==BM_MULTIPLY || l.blend==BM_SCREEN)
+        set_blend((l.lumaMode || l.depthWasActive) && (l.blend==BM_MULTIPLY || l.blend==BM_SCREEN)
                   ? BM_NORMAL : l.blend);
         gl_UseProgram(w.program);
         gl_Uniform1i(w.uTex, 0);
@@ -16433,6 +18665,8 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
         gl_Uniform1i(w.uTexV, 2);
         gl_Uniform1f(w.uIsYUV, l.isYUV ? 1.0f : 0.0f);
         gl_Uniform1f(w.uBrightness, (float)l.brightness);
+        gl_Uniform1f(w.uContrast, (float)l.contrast);
+        gl_Uniform1f(w.uHighlights, (float)l.highlights);
         gl_Uniform1f(w.uSaturation, (float)l.saturation);
         gl_Uniform1f(w.uInvert, (float)l.invert);
         gl_Uniform1f(w.uAlpha, (float)compute_fade_alpha(l));
@@ -16542,7 +18776,7 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
     if(g_editMode && g_assignMode && !w.overview &&
        w.activeLayer>=0 && w.activeLayer<int(w.layers.size())){
         Layer& layer=*w.layers[w.activeLayer];
-        if(!layer.isShader && layer.influence.mode!=pm_influence::OFF &&
+        if(g_editorSelectedGroup && layer.sourceGroup==g_editorSelectedGroup && !layer.isShader && layer.influence.mode!=pm_influence::OFF &&
            !layer.influencePreviewRGBA.empty() && layer.influenceSrcW>0){
             if(!layer.influencePreviewTex)glGenTextures(1,&layer.influencePreviewTex);
             glBindTexture(GL_TEXTURE_2D,layer.influencePreviewTex);
@@ -16584,6 +18818,7 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
         return;
     }
 
+    if(g_remote.enabled)draw_run_flashlight(w,true);
     // RUN is always projection-clean: no permanent FPS or layer ID text.
     // A short, subtle hint is shown *only* in the editor window after movement.
     // Projector windows remain free of overlays even when a mouse is attached.
@@ -16607,7 +18842,8 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
     }
     // Secret mode: very faint frame on selected layer only
     if (!g_editMode && g_secretMode) {
-        if (w.activeLayer >= 0 && w.activeLayer < (int)w.layers.size()) {
+        if (w.activeLayer >= 0 && w.activeLayer < (int)w.layers.size() &&
+           g_editorSelectedGroup && w.layers[w.activeLayer]->sourceGroup==g_editorSelectedGroup) {
             const Layer& l = *w.layers[w.activeLayer];
             const float* col = g_layerColors[w.activeLayer % 8];
             glColor4f(col[0], col[1], col[2], 0.15f);
@@ -16628,6 +18864,7 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
             }
         }
         // No permanent counters in the optional secret/presentation mode.
+        draw_projection_lock_warning(w);
         if (w.hasMouse) draw_crosshair_small(w);
         return;
     }
@@ -16649,47 +18886,12 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
             draw_text(center.x-81.f,center.y-5.f,1.35f,"KAMERA: KEIN SIGNAL");
         else draw_text(center.x-63.f,center.y-5.f,1.5f,"KAMERA: WARTE AUF BILD");
     }
-    // Global media are editable on every projector, even if the decoder and
-    // logical source were first created on a DIFFERENT physical display.
-    // Old per-window layers keep their native warp handles below.
-    {
-        std::set<uint64_t> seen;
-        for(Window* owner:g_windows)if(!owner->isOverviewTool && owner->shareGroup==w.shareGroup)
-            for(Layer* shared:owner->layers){
-                if(!shared->canvasMapped || !seen.insert(shared->sourceGroup).second)continue;
-                if(std::find(w.layers.begin(),w.layers.end(),shared)!=w.layers.end())continue;
-                Vec2 pts[4];if(!canvas_media_screen_corners(w,*shared,pts))continue;
-                const bool selected=(w.externalMedia==shared);
-                glColor4f(selected?1.f:.42f,selected?.93f:.55f,selected?.37f:.61f,
-                          selected?.85f:.16f);
-                glLineWidth(selected?2.3f:0.55f);
-                glBegin(GL_LINE_LOOP);for(const auto& pt:pts)glVertex2f(pt.x,pt.y);glEnd();
-                if(selected)for(const auto& pt:pts){
-                    glBegin(GL_QUADS);
-                    glVertex2f(pt.x-9,pt.y-9);glVertex2f(pt.x+9,pt.y-9);
-                    glVertex2f(pt.x+9,pt.y+9);glVertex2f(pt.x-9,pt.y+9);glEnd();
-                }
-            }
-    }
-    // Edit mode UI
+    draw_editor_source_frames(w);
     for (size_t li = 0; li < w.layers.size(); ++li) {
         const Layer& l = *w.layers[li];
         if (!renderable_editor_layer(w,&l)) continue;
         const float* col = g_layerColors[li % 8];
-        bool active = !w.externalMedia && ((int)li == w.activeLayer);
-        // Nur die ausgewaehlte Ebene leuchtet; alle anderen bilden ein dezentes Drahtmodell.
-        glColor4f(active?col[0]:.53f,active?col[1]:.59f,active?col[2]:.64f,
-                  active?(l.visible?.9f:.40f):.14f);
-        glLineWidth(active ? 2.0f : 0.55f);
-        glBegin(GL_LINE_LOOP);
-          for (int i = 0; i < 4; ++i) glVertex2f(l.corners[i].x, l.corners[i].y);
-        glEnd();
-    }
-    for (size_t li = 0; li < w.layers.size(); ++li) {
-        const Layer& l = *w.layers[li];
-        if (!renderable_editor_layer(w,&l)) continue;
-        const float* col = g_layerColors[li % 8];
-        bool active = !w.externalMedia && ((int)li == w.activeLayer);
+        bool active = !w.externalMedia && ((int)li == w.activeLayer) && g_editorSelectedGroup && l.sourceGroup==g_editorSelectedGroup;
         if(!active)continue; // keine Eckkaesten oder Drehsymbole bei inaktiven Medien
         bool round  = (l.mode == LM_SCALE);
         for (int i = 0; i < 4; ++i) {
@@ -16707,7 +18909,7 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
         const Layer& l = *w.layers[li];
         if (!renderable_editor_layer(w,&l)) continue;
         const float* col = g_layerColors[li % 8];
-        bool active = !w.externalMedia && ((int)li == w.activeLayer);
+        bool active = !w.externalMedia && ((int)li == w.activeLayer) && g_editorSelectedGroup && l.sourceGroup==g_editorSelectedGroup;
         if(!active)continue; // keine Maske/kein M-Griff bei inaktiven Medien
         bool hasMask = (l.maskInset > 0.001);
         if (hasMask && active) {
@@ -16822,7 +19024,8 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
     if(g_assignMode && !w.overview){
         glColor4f(.10f,.90f,.65f,.95f);
         draw_text(12,w.height-48,1.55f,"Z: QUELLE / WIRKUNG  |  RECHTS: PIE  |  LINKS: MAPPEN");
-        if(w.activeLayer>=0 && w.activeLayer<int(w.layers.size()) && !w.layers[w.activeLayer]->isShader){
+        if(w.activeLayer>=0 && w.activeLayer<int(w.layers.size()) && g_editorSelectedGroup &&
+           w.layers[w.activeLayer]->sourceGroup==g_editorSelectedGroup && !w.layers[w.activeLayer]->isShader){
             Layer& l=*w.layers[w.activeLayer];
             char info[240];snprintf(info,sizeof(info),"EBENE %d: %s  %s  %d%%  %s",
                 w.activeLayer,pm_influence::name(l.influence.mode),
@@ -16838,10 +19041,14 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
     {PMUiAround ui(0,0,pm_window_ui_scale(w));
     char buf[160];
     glColor4f(0.17f, 0.85f, 0.80f, 0.95f);   // teal
-    snprintf(buf, sizeof(buf), "W%d/%d  FPS %d/%dv",
+    if(g_pieSimple)
+        snprintf(buf,sizeof(buf),"W%d/%d  FPS %d",windowIndex+1,windowCount,(int)(g_fps+.5f));
+    else snprintf(buf, sizeof(buf), "W%d/%d  FPS %d/%dv",
              windowIndex + 1, windowCount,
              (int)(g_fps + 0.5f), (int)(g_videoFps + 0.5f));
     draw_text(10, 12, 2.0f, buf);
+    if(!g_pieSimple){
+    int y = g_remote.enabled?54:36;
     if (w.activeLayer >= 0 && w.activeLayer < (int)w.layers.size()) {
         Layer& la = *w.layers[w.activeLayer];
         snprintf(buf, sizeof(buf), "L%d %s %s%s%s%s%s",
@@ -16853,7 +19060,7 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
         const float* col = g_layerColors[w.activeLayer % 8];
         glColor4f(col[0], col[1], col[2], 1);
         draw_text(10, 36, 2.0f, buf);
-        int y = 60;
+        y = 60;
         if (la.playtimeMax > 0 || la.playtimeStart > 0) {
             snprintf(buf, sizeof(buf), "PLAY %.1f-%.1fS",
                      la.playtimeStart,
@@ -16898,9 +19105,18 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
             if(w.triggerEdit && !g_startEditMode) {
                 snprintf(buf,sizeof(buf),"TRIGGER ID %d: KLICK=ID/MODUS  RAD=RADIUS  ENTER=TEST",
                          w.triggerId);
-                glColor4f(.90f,.80f,.25f,1.f);draw_text(10,y,1.2f,buf);
+                glColor4f(.90f,.80f,.25f,1.f);draw_text(10,y,1.2f,buf);y+=15;
             }
         }
+    }
+    pm_draw_esp_traffic(w,float(y)+8.f);
+    } // detailed ADVANCED HUD
+
+    if(g_remote.enabled){
+        const std::string address=g_remote.qrAddress.empty()?"REMOTE: STARTET ...":"REMOTE: http://"+g_remote.qrAddress+"/";
+        glColor4f(.25f,.9f,.83f,.95f);
+        // Place just below the FPS line at the left margin, separate from advanced diagnostics.
+        draw_text(10.f,34.f,1.f,address.c_str());
     }
 
     } // HUD scale only
@@ -17025,6 +19241,7 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
         draw_text(wx,wy,1.25f,g_mediaLockWarning.c_str());
     }
 
+    draw_projection_lock_warning(w);
     // Maus auch bei offener Zeitleiste sichtbar halten. Direkt ueber dem
     // Timeline-Panel kleiner Praezisionsmarker, ausserhalb grosses Kreuz.
     if(w.hasMouse && !w.paramPanel && !w.fxPanel && !w.paintMode){
@@ -17042,17 +19259,18 @@ static void pm_set_window_icon(SDL_Window* sdl_window) {
     SDL_Surface* icon = IMG_Load("mapper-icon.png");
     if (icon) { SDL_SetWindowIcon(sdl_window, icon); SDL_FreeSurface(icon); }
 }
-static Window* create_window(int displayIdx, bool startWindowed) {
+static Window* create_window(int displayIdx, bool startWindowed, bool hidden) {
     int nDisp = SDL_GetNumVideoDisplays();
     if (displayIdx < 0 || displayIdx >= nDisp) displayIdx = 0;
-    SDL_DisplayMode dm;
-    SDL_GetDesktopDisplayMode(displayIdx, &dm);
+    SDL_DisplayMode dm{};
+    if(SDL_GetDesktopDisplayMode(displayIdx, &dm)!=0){dm.w=1280;dm.h=720;}
     int winW = startWindowed ? 1280 : dm.w;
     int winH = startWindowed ? 720  : dm.h;
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     uint32_t flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
-    if (!startWindowed) flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+    if (hidden) flags |= SDL_WINDOW_HIDDEN;
+    else if (!startWindowed) flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
     char title[64];
     snprintf(title, sizeof(title), "MOPPER  [display %d]", displayIdx);
     SDL_Window* sdlWin = SDL_CreateWindow(title,
@@ -17117,6 +19335,42 @@ static Window* create_window(int displayIdx, bool startWindowed) {
             g_windows.size(), displayIdx, w->width, w->height);
     return w;
 }
+// Reconcile saved assignments with current physical SDL topology. Never delete
+// a parked window's layers or alter a saved viewport to fit an unrelated screen.
+static void pm_reconcile_outputs(bool loading){
+    if(!g_editor)return;
+    const int displays=SDL_GetNumVideoDisplays();
+    if(displays<=0)return;
+    const int actualEditor=SDL_GetWindowDisplayIndex(g_editor->sdl);
+    if(actualEditor>=0 && actualEditor<displays)g_editor->displayIdx=actualEditor;
+    std::vector<Window*> outputs;
+    std::vector<pm_outputs::Slot> slots;
+    for(Window* w:g_windows)if(!w->isOverviewTool && !w->isTimelineTool){
+        outputs.push_back(w);slots.push_back({w->displayIdx,w->isEditor,w->outputEnabled});
+    }
+    auto live=pm_outputs::live(slots,displays);
+    for(size_t i=0;i<outputs.size();++i){
+        Window* w=outputs[i];if(w->isEditor)continue;
+        if(live[i] && !loading && SDL_GetWindowDisplayIndex(w->sdl)!=w->displayIdx)live[i]=false;
+        if(!live[i]){
+            if(w->outputEnabled)fprintf(stderr,"[Display] Ausgang %d geparkt (nicht vorhanden / doppelt / verschoben); Layer bleiben erhalten.\n",w->displayIdx);
+            w->outputEnabled=false;
+            if(!(SDL_GetWindowFlags(w->sdl)&SDL_WINDOW_HIDDEN))SDL_HideWindow(w->sdl);
+            continue;
+        }
+        if(loading){
+            SDL_SetWindowPosition(w->sdl,SDL_WINDOWPOS_CENTERED_DISPLAY(w->displayIdx),SDL_WINDOWPOS_CENTERED_DISPLAY(w->displayIdx));
+            SDL_ShowWindow(w->sdl);
+            if(w->fullscreen && SDL_SetWindowFullscreen(w->sdl,SDL_WINDOW_FULLSCREEN_DESKTOP)!=0){
+                w->fullscreen=false;fprintf(stderr,"[Display] Fullscreen fehlgeschlagen: %s\n",SDL_GetError());
+            }
+            if(SDL_GetWindowDisplayIndex(w->sdl)!=w->displayIdx){
+                w->outputEnabled=false;SDL_HideWindow(w->sdl);
+                fprintf(stderr,"[Display] Ausgang %d geparkt: physische Zuordnung fehlgeschlagen.\n",w->displayIdx);
+            }
+        }
+    }
+}
 static void remove_window(Window* w) {
     SDL_GL_MakeCurrent(w->sdl, w->gl);
     for (Layer* lp : w->layers) { layer_shutdown(*lp); delete lp; }
@@ -17170,6 +19424,8 @@ static void remove_window(Window* w) {
     for(auto& kv:w->fxBlurTargets)pm_fx_release(kv.second);w->fxBlurTargets.clear();
     if (w->program) { gl_DeleteProgram(w->program); w->program = 0; }
     pm_ui_font::release_context(w->gl);
+    if(auto it=g_remotePreviews.find(w->gl);it!=g_remotePreviews.end()){it->second.release(w->gl);g_remotePreviews.erase(it);}
+    if(!g_remotePreviewPath.empty()){const auto p=g_remotePreviewPath+".preview."+std::to_string(w->sdlId);::unlink(p.c_str());::unlink((p+".new").c_str());}
     pm_video_pbo_release(w->gl);
     SDL_GL_DeleteContext(w->gl);
     SDL_DestroyWindow(w->sdl);
@@ -17209,7 +19465,7 @@ static bool ensure_editor_projection_layer(Window& editor,const Layer* oldOutput
         std::copy(oldOutput->sourceUV,oldOutput->sourceUV+4,l->sourceUV);
         l->sourceRotationDeg=oldOutput->sourceRotationDeg;
         for(int i=0;i<4;++i)l->corners[i]=oldOutput->corners[i];
-        l->brightness=oldOutput->brightness;
+        l->highlights=oldOutput->highlights;l->brightness=oldOutput->brightness;l->contrast=oldOutput->contrast;
         l->saturation=oldOutput->saturation;
         l->invert=oldOutput->invert;
         l->maskInset=oldOutput->maskInset;
@@ -17274,16 +19530,24 @@ static void toggle_display_projection(Window& editor,int display) {
         save_state(g_statePath);
         return;
     }
-    for(Window* out:g_windows)if(!out->isEditor && !out->isOverviewTool && out->displayIdx==display) {
+    Window* savedOutput=nullptr;
+    for(Window* candidate:g_windows)if(!candidate->isEditor && !candidate->isOverviewTool && candidate->displayIdx==display){
+        if(!savedOutput || candidate->outputEnabled)savedOutput=candidate;
+        if(candidate->outputEnabled)break;
+    }
+    if(Window* out=savedOutput) {
         // v1.2: The output SDL window AND ALL its layers survive an OFF toggle.
         // Previously remove_window() irreversibly destroyed videos and mappings.
         out->outputEnabled=!out->outputEnabled;
         if(out->outputEnabled){
+            SDL_SetWindowFullscreen(out->sdl,0);
+            SDL_SetWindowPosition(out->sdl,SDL_WINDOWPOS_CENTERED_DISPLAY(display),SDL_WINDOWPOS_CENTERED_DISPLAY(display));
             SDL_ShowWindow(out->sdl);
             if(SDL_SetWindowFullscreen(out->sdl,SDL_WINDOW_FULLSCREEN_DESKTOP)==0)
                 out->fullscreen=true;
             else fprintf(stderr,"[Display] Fullscreen fehlgeschlagen: %s\n",SDL_GetError());
         }else SDL_HideWindow(out->sdl);
+        pm_reconcile_outputs();
         SDL_RaiseWindow(editor.sdl);
         fprintf(stderr,"[Projektoren] Display %d %s (Layer und Mapping behalten)\n",
                 display,out->outputEnabled?"AN":"AUS");
@@ -17336,10 +19600,11 @@ static void toggle_display_projection(Window& editor,int display) {
                 map_source_to_output(*src,*out);
         }
     }
+    pm_reconcile_outputs();
     SDL_GL_MakeCurrent(editor.sdl,editor.gl);
     SDL_RaiseWindow(editor.sdl);
     save_state(g_statePath);
-    fprintf(stderr,"[Projektoren] Display %d aktiviert (Fullscreen)\n",display);
+    fprintf(stderr,"[Projektoren] Display %d %s\n",display,out->outputEnabled?"aktiviert":"geparkt");
 }
 static Window* window_from_id(uint32_t id) {
     for (Window* w : g_windows) if (w->sdlId == id) return w;
@@ -17496,6 +19761,8 @@ static void esp_set_presentation(bool presentation) {
         SDL_GL_MakeCurrent(w->sdl, w->gl);
         for (Layer* lp : w->layers) {
             if (lp->espMask == 0 && !lp->micEnabled) continue;
+            if(lp->explicitlyHidden){lp->visible=false;continue;}
+            lp->triggerWait=0;
             if (presentation) {
                 lp->visible = false;
                 lp->triggerActive=false;lp->fileTriggerActive=false;
@@ -17512,8 +19779,12 @@ static void esp_set_presentation(bool presentation) {
                 lp->micSwitchOn=false;lp->micSwitchFadeFrom=0.f;
                 lp->awaitFrame = false;
                 if (lp->pipeline) {
-                    lp->paused=false;
-                    gst_element_set_state(lp->pipeline, GST_STATE_PLAYING);
+                    if(tl_playable(*lp)&&lp->pausedByAll&&lp->pausedBeforeAll&&!lp->manualPauseActive){
+                        lp->pausedBeforeAll=false;
+                        layer_freeze_video_clock(*lp,SDL_GetTicks());
+                    }
+                    lp->paused=lp->manualPauseActive||lp->pausedByAll;
+                    gst_element_set_state(lp->pipeline, lp->paused?GST_STATE_PAUSED:GST_STATE_PLAYING);
                     lp->rate = 1.0;
                     layer_restart_segment(*lp);
                 }
@@ -17621,11 +19892,24 @@ static bool trigger_uv_screen(Window& w,const ShaderModule& m,float u,float v,Ve
 
 // Edit und Run bleiben global; die O-Uebersicht ist ein separates Werkzeugfenster.
 static void set_edit_mode_global(bool enabled) {
+    g_remoteEditCursorSuppressed=false;
     if(g_editMode==enabled)return;
+    for(auto& entry:g_tlTracks){entry.second.reset();entry.second.live.stop();entry.second.live.paused=false;}
     g_editMode=enabled;
+    if(g_editMode){
+        Layer* selected=remote_find_source(g_editorSelectedGroup);
+        if(!selected){
+            const auto sources=timeline_sources();
+            if(!sources.empty())selected=sources.front();
+        }
+        if(selected)select_source_globally(selected);
+    }
     if(!g_editMode){
         pm_preview_cancel();
-        for(Window* out:g_windows)for(Layer* l:out->layers)pm_preview_resume(*l,true);
+        // Entering RUN always releases temporary mapping stills for file videos,
+        // even if the user was individually paused before taking the still.
+        for(Window* out:g_windows)for(Layer* l:out->layers)pm_preview_resume(*l,!tl_playable(*l));
+        run_release_manual_video_pauses();
         g_preview.status.clear();
         g_startEditMode=false;g_startEditModule.reset();
         g_triggerEditModule.reset();
@@ -17650,6 +19934,11 @@ static void set_edit_mode_global(bool enabled) {
         pie_close(*ww);ww->paramPanel=false;ww->paramDrag=-1;
         ww->fxPanel=false;ww->fxDrag=-1;
     }
+}
+static void set_remote_edit_mode(bool enabled){
+    set_edit_mode_global(enabled);
+    g_remoteEditCursorSuppressed=enabled;
+    SDL_ShowCursor(SDL_DISABLE);
 }
 // Floating O uses a separate SDL window with a shared OpenGL context.
 // It has its own frameless header/X; never serialize it as a projector.
@@ -17977,8 +20266,7 @@ static void handle_key(Window& w, SDL_Keycode k, bool shift, bool ctrl,
         w.markerPie.active=false;
         const float x=std::clamp(float(w.mouseX),160.f,std::max(160.f,float(w.width)-160.f));
         const float y=std::clamp(float(w.mouseY),160.f,std::max(160.f,float(w.height)-160.f));
-        w.pieModule.reset();w.pie.contextLabel="SYSTEM";
-        pie_open_items(w,x,y,SYSTEM_ITEMS,int(sizeof(SYSTEM_ITEMS)/sizeof(SYSTEM_ITEMS[0])));
+        pie_open_system_root(w,x,y);
         return;
     }
     if(g_import.active){
@@ -18312,7 +20600,7 @@ static void handle_key(Window& w, SDL_Keycode k, bool shift, bool ctrl,
     }
     else if (k==SDLK_TAB && g_assignMode && g_editMode && !w.overview && !w.pie.active){
         int idx=pick_influence_layer(w,float(w.mouseX),float(w.mouseY),1);
-        if(idx>=0){w.activeLayer=idx;fprintf(stderr,"[Zuweisung] Ueberlappender Layer %d: %s\n",idx,w.layers[idx]->source.c_str());}
+        if(idx>=0){select_layer_ptr(w,w.layers[idx]);fprintf(stderr,"[Zuweisung] Ueberlappender Layer %d: %s\n",idx,w.layers[idx]->source.c_str());}
     }
     else if (k == SDLK_z && g_editMode && !ctrl) {
         g_assignMode=!g_assignMode;
@@ -18331,10 +20619,9 @@ static void handle_key(Window& w, SDL_Keycode k, bool shift, bool ctrl,
         if (!layers.empty()) {
             int pick = layers[rand() % layers.size()];
             Layer& rl = *w.layers[pick];
-            rl.visible = true;
-            layer_trigger_play(rl);
-            layer_restart_segment(rl);
-            w.activeLayer = pick;
+            if(tl_playable(rl)){if(!layer_trigger_busy(rl))layer_accept_file_trigger(rl);}
+            else{rl.visible=true;layer_trigger_play(rl);layer_restart_segment(rl);}
+            select_layer_ptr(w,w.layers[pick]);
             fprintf(stderr, "Z-Trigger: Layer %d\n", pick);
         }
     }
@@ -18382,7 +20669,10 @@ static void handle_key(Window& w, SDL_Keycode k, bool shift, bool ctrl,
     else if (k == SDLK_n) add_new_window(startWindowed);
     else if (k == SDLK_TAB) {
         int n = (int)w.layers.size();
-        if (n > 0) w.activeLayer = (w.activeLayer + (shift ? n - 1 : 1)) % n;
+        if (n > 0){
+            const int next=w.activeLayer<0?(shift?n-1:0):(w.activeLayer+(shift?n-1:1))%n;
+            select_layer_ptr(w,w.layers[next]);
+        }
     }
     else if (k == SDLK_v && act) {act->visible=!act->visible;act->explicitlyHidden=!act->visible;}
     else if (k == SDLK_r && !g_assignMode) {
@@ -18405,10 +20695,7 @@ static void handle_key(Window& w, SDL_Keycode k, bool shift, bool ctrl,
             act->userMoved = false;
         }
     }
-    else if (k == SDLK_SPACE) {
-        if (shift) for (Layer* lp : w.layers) layer_toggle_pause(*lp);
-        else if (act) layer_toggle_pause(*act);
-    }
+    else if (k == SDLK_SPACE) { all_pause_set(!g_allPause); }
     else if (k == SDLK_1 && !g_assignMode) w.activeCorner = 0;
     else if (k == SDLK_2 && !g_assignMode) w.activeCorner = 1;
     else if (k == SDLK_3 && !g_assignMode) w.activeCorner = 2;
@@ -18417,6 +20704,129 @@ static void handle_key(Window& w, SDL_Keycode k, bool shift, bool ctrl,
     else if (act && (!g_assignMode || !act->isShader) && (!w.projectionLocked || (g_assignMode && !act->isShader)) && k == SDLK_RIGHT) { act->corners[w.activeCorner].x += step; act->userMoved = true; }
     else if (act && (!g_assignMode || !act->isShader) && (!w.projectionLocked || (g_assignMode && !act->isShader)) && k == SDLK_UP)    { act->corners[w.activeCorner].y -= step; act->userMoved = true; }
     else if (act && (!g_assignMode || !act->isShader) && (!w.projectionLocked || (g_assignMode && !act->isShader)) && k == SDLK_DOWN)  { act->corners[w.activeCorner].y += step; act->userMoved = true; }
+}
+
+// Remote keys are semantic, application-local strokes, never OS-level input.
+// Resolve the shared remote selection at execution time (including preceding
+// SEL / TAB messages), not the desktop's currently focused SDL window.
+static void remote_keyboard_command(std::istream& in){
+    pm_remote_keys::Stroke stroke;
+    if(!pm_remote_keys::parse(in,stroke) || g_import.active || g_confirmExit ||
+       g_triggerHeld.active || g_remote.qrVisible)return;
+    const auto& key=stroke.key;
+    if(stroke.ctrl && key=="s"){if(!g_statePath.empty())save_state(g_statePath,true);return;}
+    if(key=="space"){all_pause_set(!g_allPause);return;}
+    if(key=="x"&&!stroke.shift){toggle_global_test_pattern();return;}
+    if(key=="e"){set_remote_edit_mode(!g_editMode);return;}
+    if(key=="tab"){
+        auto sources=timeline_sources();
+        sources.erase(std::remove_if(sources.begin(),sources.end(),[](Layer* l){return !l || !l->sourceGroup;}),sources.end());
+        if(sources.empty())return;
+        auto at=std::find_if(sources.begin(),sources.end(),[](Layer* l){return l->sourceGroup==g_remoteSelectedGroup;});
+        const auto n=sources.size();
+        const auto i=at==sources.end()?(stroke.shift?0:n-1):size_t(at-sources.begin());
+        Layer* next=sources[(i+(stroke.shift?n-1:1))%n];
+        select_source_globally(next);
+        return;
+    }
+    Layer* media=remote_find_source(g_remoteSelectedGroup);
+    Window* owner=nullptr;
+    if(media)for(Window* w:g_windows)if(w && !w->isOverviewTool && !w->isTimelineTool &&
+        std::find(w->layers.begin(),w->layers.end(),media)!=w->layers.end()){owner=w;break;}
+    if(!owner)media=nullptr;
+    const bool outputKey=key=="f"||key=="f9"||key=="f10"||key=="f11";
+    Window* w=outputKey&&stroke.output?remote_output(stroke.output):owner;
+    if(outputKey&&stroke.output&&!w)return; // disconnected output, never another output by accident
+    if(!w)w=g_editor;
+    if(!w)for(Window* candidate:g_windows)if(candidate&&!candidate->isOverviewTool&&!candidate->isTimelineTool){w=candidate;break;}
+    if(!w||!w->sdl)return;
+    if(media && w==owner)select_layer_ptr(*w,media);
+    if(outputKey&&stroke.output&&(key=="f9"||key=="f10"||key=="f11")){
+        // Crop the requested projector's existing viewport, not a random layer.
+        if(w->projectionLocked)return;
+        Layer* crop=projection_layer(*w);
+        if(!crop)return;
+        layout_capture_undo();
+        const float uv[4]={key=="f10"?.5f:0.f,0.f,key=="f9"?.5f:1.f,1.f};
+        std::copy(uv,uv+4,crop->sourceUV);
+        w->viewCropReady=true;constrain_source_crop(*crop);
+        canvas_media_refresh_all_local();return;
+    }
+    if(stroke.ctrl && key=="z" && !w->paintMode){
+        if(stroke.shift)layout_redo();else layout_undo();return;
+    }
+    const bool toolMode=w->paintMode||w->triggerEdit||w->paramPanel||w->fxPanel||g_startEditMode||g_assignMode;
+    if(!toolMode && key=="v" && media){
+        remote_command("VIS "+std::to_string(media->sourceGroup)+(media->visible?" 0":" 1"));return;
+    }
+    if(!toolMode && key.size()==1 && key[0]>='1'&&key[0]<='4'){
+        if(media)w->activeCorner=key[0]-'1';
+        return;
+    }
+    const bool arrow=key=="left"||key=="right"||key=="up"||key=="down";
+    if(!toolMode && (arrow||key=="r")){
+        if(!media || !owner || media->canvasLocked || (!media->canvasMapped&&w->projectionLocked))return;
+        layout_capture_undo();
+        if(media->canvasMapped){
+            if(arrow){
+                const float step=stroke.shift?10.f:1.f;
+                auto& point=media->canvasCorners[std::clamp(w->activeCorner,0,3)];
+                if(key=="left"||key=="right")point.x+=(key=="left"?-step:step)/std::max(1,g_canvasW);
+                else point.y+=(key=="up"?-step:step)/std::max(1,g_canvasH);
+                media->userMoved=true;
+                canvas_media_propagate_group(*media);canvas_media_refresh_all_local();
+            }else{
+                const float cw=float(std::max(1,g_canvasW)),ch=float(std::max(1,g_canvasH));
+                const int vw=media->frame.width>0?media->frame.width:media->texW;
+                const int vh=media->frame.height>0?media->frame.height:media->texH;
+                const float aspect=vw>0&&vh>0?float(vw)/vh:16.f/9.f;
+                const float width=std::min(.42f*cw,.84f*ch*aspect)/cw;
+                const float height=width*cw/aspect/ch,x=.5f-width*.5f,y=.5f-height*.5f;
+                media->canvasCorners[0]={x,y};media->canvasCorners[1]={x+width,y};
+                media->canvasCorners[2]={x+width,y+height};media->canvasCorners[3]={x,y+height};
+                media->userMoved=true;
+                canvas_media_propagate_group(*media);canvas_media_refresh_all_local();
+            }
+            return;
+        }
+        // Legacy local-pixel geometry, same corner and reset semantics as desktop.
+        if(arrow){
+            const float step=stroke.shift?10.f:1.f;
+            auto& point=media->corners[std::clamp(w->activeCorner,0,3)];
+            if(key=="left"||key=="right")point.x+=key=="left"?-step:step;
+            else point.y+=key=="up"?-step:step;
+            media->userMoved=true;
+        }else{
+            layer_default_corners(*media,w->width,w->height,w->activeLayer,int(w->layers.size()));
+            if(media->frame.width>0)layer_fit_aspect(*media,w->width,w->height,media->frame.width,media->frame.height);
+            media->userMoved=false;
+        }
+        return;
+    }
+    // A numeric stroke in trigger mode selects an ID, without the desktop's
+    // hold-and-release placement gesture (which needs a real local cursor).
+    if(g_editMode && w->triggerEdit && !g_startEditMode && key.size()==1 && key[0]>='1'&&key[0]<='9'){
+        if(auto module=g_triggerEditModule.lock())shared_trigger_id(module.get(),key[0]-'0');
+        return;
+    }
+    // Use existing shortcuts, including the plugin-specific modes and modifiers.
+    // No remote app-quit or file chooser commands; no synthetic held modifiers.
+    if(!media && (arrow||key=="r"||key=="v"||key=="z"||key=="0"||
+       (key.size()==1&&key[0]>='1'&&key[0]<='9')))return;
+    SDL_Keycode code=SDLK_UNKNOWN;
+    if(key.size()==1)code=SDL_Keycode(key[0]);
+    else if(key=="return")code=SDLK_RETURN;
+    else if(key=="left")code=SDLK_LEFT;else if(key=="right")code=SDLK_RIGHT;
+    else if(key=="up")code=SDLK_UP;else if(key=="down")code=SDLK_DOWN;
+    else if(key=="pageup")code=SDLK_PAGEUP;else if(key=="pagedown")code=SDLK_PAGEDOWN;
+    else if(key=="plus")code=SDLK_PLUS;else if(key=="minus")code=SDLK_MINUS;
+    else if(key=="equals")code=SDLK_EQUALS;else if(key=="comma")code=SDLK_COMMA;else if(key=="period")code=SDLK_PERIOD;
+    else if(key=="lbracket")code=SDLK_LEFTBRACKET;else if(key=="rbracket")code=SDLK_RIGHTBRACKET;
+    else if(key[0]=='f'){const int n=std::stoi(key.substr(1));code=SDLK_F1+n-1;}
+    if(code==SDLK_UNKNOWN)return;
+    SDL_GL_MakeCurrent(w->sdl,w->gl);
+    bool keepRunning=true; // exit confirmation is intentionally not exposed
+    handle_key(*w,code,stroke.shift,stroke.ctrl,false,keepRunning);
 }
 
 static int pick_influence_layer(const Window& w,float x,float y,int advance) {
@@ -18547,11 +20957,39 @@ static bool marker_pie_mouse_down(Window& w,int button,float px,float py){
     return true;
 }
 
+#include "pm_touch_input.h"
+// Opt-in diagnostic only: no synthetic clicks or changed input policy.
+static bool pm_input_trace_enabled(){
+    static const bool enabled=[](){const char* v=std::getenv("MOPPER_INPUT_TRACE");return v && std::string(v)=="1";}();
+    return enabled;
+}
+static void pm_input_trace_button(const char* stage,const SDL_MouseButtonEvent& ev,Window* w){
+    if(!pm_input_trace_enabled())return;
+    int x=0,y=0;const Uint32 mask=SDL_GetMouseState(&x,&y);
+    auto* focus=SDL_GetMouseFocus();
+    const char* driver=SDL_GetCurrentVideoDriver();
+    fprintf(stderr,"[INPUT] %s %s ts=%u id=%u which=%u b=%u xy=%d,%d state=%u mouse=%d,%d mask=%x focus=%u driver=%s EDIT=%d SECRET=%d dialog=%d import=%d convert=%d qr=%d exit=%d\n",
+        stage,ev.type==SDL_MOUSEBUTTONDOWN?"DOWN":"UP",unsigned(ev.timestamp),unsigned(ev.windowID),unsigned(ev.which),unsigned(ev.button),ev.x,ev.y,unsigned(ev.state),x,y,unsigned(mask),
+        focus?unsigned(SDL_GetWindowID(focus)):0u,driver?driver:"?",int(g_editMode),int(g_secretMode),int(pm_project_dialog_busy()),int(g_import.active),int(g_mediaJob.pid>0),int(g_remote.qrVisible),int(g_confirmExit));
+    if(!w){fprintf(stderr,"[INPUT] no matching MOPPER window\n");return;}
+    int ww=0,wh=0,dw=0,dh=0;
+    SDL_GetWindowSize(w->sdl,&ww,&wh);SDL_GL_GetDrawableSize(w->sdl,&dw,&dh);
+    fprintf(stderr,"[INPUT] window id=%u size=%dx%d SDL=%dx%d drawable=%dx%d cursor=%d,%d editwin=%d overview=%d tool=%d output=%d locked=%d calibration=%d layers=%zu selected=%d drag=%d external=%d paint=%d trigger=%d start=%d marker=%d\n",
+        unsigned(w->sdlId),w->width,w->height,ww,wh,dw,dh,w->mouseX,w->mouseY,int(w->isEditor),int(w->overview),int(w->isTimelineTool),int(w->outputEnabled),int(w->projectionLocked),int(calibration_output(*w)),w->layers.size(),w->activeLayer,int(w->dragMode),int(w->externalDrag),int(w->paintMode),int(w->triggerEdit||g_triggerHeld.active),int(g_startEditMode),int(w->markerPie.active));
+    if(w->pie.active && !w->pie.stack.empty()){
+        const auto& lv=w->pie.stack.back();
+        const float mx=pm_pie_mouse_coord(float(ev.x),w->pie.cx,*w),my=pm_pie_mouse_coord(float(ev.y),w->pie.cy,*w);
+        const int hit=lv.kind==PK_ITEMS?pie_items_hit(*w,mx,my):-99;
+        fprintf(stderr,"[INPUT] pie kind=%d depth=%zu center=%.1f,%.1f radii=%.1f,%.1f scale=%.3f mapped=%.1f,%.1f hover=%d hit=%d label=%s\n",
+            int(lv.kind),w->pie.stack.size(),w->pie.cx,w->pie.cy,w->pie.rIn,w->pie.rOut,pm_pie_render_scale(*w),mx,my,w->pie.hover,hit,hit>=0&&hit<lv.n&&lv.items?lv.items[hit].label:"-");
+    }
+}
 static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
+    const auto traceReturn=[](int line){if(pm_input_trace_enabled())fprintf(stderr,"[INPUT] handle_mouse_down return line=%d\n",line);};
     // Close O before any paint/import/modal input handling. The X always works.
     if(w.isOverviewTool && ev.button==SDL_BUTTON_LEFT && ev.y>=7 && ev.y<44 &&
-       ev.x>=w.width-57){close_overview_tool();return;}
-    if(g_import.active)return; // Preview is modal: no accidental projector movement.
+       ev.x>=w.width-57){close_overview_tool();{traceReturn(__LINE__);return;}}
+    if(g_import.active){traceReturn(__LINE__);return;} // Preview is modal: no accidental projector movement.
     if(!g_editMode && !g_secretMode){
         if(ev.button==SDL_BUTTON_RIGHT){
             if(w.pie.active)pie_close(w);
@@ -18561,20 +20999,20 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
                 pie_open_context(w,float(ev.x),float(ev.y),clicked);
                 SDL_ShowCursor(SDL_ENABLE);
             }
-            return;
+            {traceReturn(__LINE__);return;}
         }
-        if(!w.pie.active)return;
+        if(!w.pie.active){traceReturn(__LINE__);return;}
     }
     float mx = (float)ev.x, my = (float)ev.y;
     if(w.paintMode && g_editMode) {
         if((ev.button==SDL_BUTTON_LEFT || ev.button==SDL_BUTTON_RIGHT) &&
-           mask_paint_begin(w,mx,my,ev.button==SDL_BUTTON_RIGHT))return;
+           mask_paint_begin(w,mx,my,ev.button==SDL_BUTTON_RIGHT)){traceReturn(__LINE__);return;}
         // In paint mode, do not accidentally move the mapping quadrilateral.
-        return;
+        {traceReturn(__LINE__);return;}
     }
-    if(marker_pie_mouse_down(w,ev.button,mx,my))return;
+    if(marker_pie_mouse_down(w,ev.button,mx,my)){traceReturn(__LINE__);return;}
     // Global trigger tool: the mouse maps through the active projector warp.
-    if(g_triggerHeld.active && g_editMode)return;
+    if(g_triggerHeld.active && g_editMode){traceReturn(__LINE__);return;}
     if(w.triggerEdit && g_editMode && !g_startEditMode){
         auto mod=g_triggerEditModule.lock();
         if(ev.button==SDL_BUTTON_LEFT && mod){
@@ -18586,17 +21024,17 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
         }else if(ev.button==SDL_BUTTON_RIGHT){
             shared_trigger_edit(w,mod.get(),false);
         }
-        return;
+        {traceReturn(__LINE__);return;}
     }
     // Spawn points live in SOURCE UV, after the shared media crop/warp.
     // Do not move the quad while placing them, including in floating O.
     if(g_startEditMode && g_editMode){
         auto mod=g_startEditModule.lock();
-        if(!mod)return;
+        if(!mod){traceReturn(__LINE__);return;}
         if(ev.button==SDL_BUTTON_LEFT){
             float u=0,v=0;
             if(!paint_uv_at(w,mx,my,u,v) || active_paint_module(w)!=mod.get()){
-                fprintf(stderr,"[Startpunkte] Klick ausserhalb der ausgewaehlten Pilzquelle.\n");return;
+                fprintf(stderr,"[Startpunkte] Klick ausserhalb der ausgewaehlten Pilzquelle.\n");{traceReturn(__LINE__);return;}
             }
             bool shift=(SDL_GetModState() & KMOD_SHIFT)!=0;
             if(shift){
@@ -18617,14 +21055,14 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
             }
         }
         if(ev.button==SDL_BUTTON_RIGHT){g_startEditMode=false;g_startEditModule.reset();}
-        return;
+        {traceReturn(__LINE__);return;}
     }
     if(w.overview && (g_editMode || w.isOverviewTool)){
         if(ev.button==SDL_BUTTON_LEFT && !w.paintMode){
             const int mode=overview_mode_hit(mx,my);
             if(mode>=0){w.overviewMode=mode;w.overviewMedia=nullptr;w.overviewMediaDrag=0;
-                w.overviewDragId=0;w.overviewWarpDragId=0;w.overviewCropCorner=-1;return;}
-            if(overview_ui_mouse_down(w,mx,my))return;
+                w.overviewDragId=0;w.overviewWarpDragId=0;w.overviewCropCorner=-1;{traceReturn(__LINE__);return;}}
+            if(overview_ui_mouse_down(w,mx,my)){traceReturn(__LINE__);return;}
         }
         OverviewControlHit hit=(w.overviewMode==1)?overview_control_hit(w,mx,my):OverviewControlHit{};
         if(ev.button==SDL_BUTTON_LEFT && hit.part==OC_TOGGLE){
@@ -18635,12 +21073,12 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
                 // Physical monitor rectangles are selection-only, never draggable.
                 for(const auto& slot:overview_displays(w))if(slot.output &&
                     point_in_quad(slot.pts,mx,my)){w.overviewSelectedId=slot.output->sdlId;break;}
-                return;
+                {traceReturn(__LINE__);return;}
             }
-            if(w.overviewMode==2){overview_warp_pick(w,mx,my);return;}
-            if(w.overviewMode==0){overview_arrangement_pick(w,mx,my);return;}
-            if(overview_toggle_media_lock(w,mx,my))return;
-            if(overview_toggle_free_resize(w,mx,my))return;
+            if(w.overviewMode==2){overview_warp_pick(w,mx,my);{traceReturn(__LINE__);return;}}
+            if(w.overviewMode==0){overview_arrangement_pick(w,mx,my);{traceReturn(__LINE__);return;}}
+            if(overview_toggle_media_lock(w,mx,my)){traceReturn(__LINE__);return;}
+            if(overview_toggle_free_resize(w,mx,my)){traceReturn(__LINE__);return;}
             if(!overview_toggle_lock(w,mx,my)){
                 // Shift+click: select the projector even below a full-screen source.
                 int handle=-1;
@@ -18653,11 +21091,12 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
                 }
                 if(media){
                     w.overviewMedia=media;
+                    select_source_globally(media);
                     if(timeline_tool_visible())g_timelineTool->timelineTarget=media;
                     if(media->canvasLocked){
                         w.overviewMediaDrag=0;
                         warn_media_locked(media->source);
-                        return;
+                        {traceReturn(__LINE__);return;}
                     }
                     layout_capture_undo();
                     w.overviewMediaDrag=(handle>=0)?2:1;
@@ -18671,7 +21110,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
                 }
             }
         }
-        return;
+        {traceReturn(__LINE__);return;}
     }
     // Eine einzige geoeffnete Zeitleiste folgt jedem Linksklick auf ein Medium,
     // auch auf Projektionsfenstern, die selbst kein Panel besitzen.
@@ -18683,21 +21122,21 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
     }
     if(w.timelinePanel && g_editMode && timeline_contains(timeline_box(w),mx,my)){
         if(ev.button==SDL_BUTTON_LEFT)timeline_mouse_down(w,mx,my);
-        return;
+        {traceReturn(__LINE__);return;}
     }
     {PMUiScope ui(w,false);const float ux=mx/ui.scale,uy=my/ui.scale;
     if(w.fxPanel && g_editMode && fx_inside(w,ux,uy)) {
         if(ev.button==SDL_BUTTON_LEFT)fx_mouse_down(w,ux,uy);
-        return;
+        {traceReturn(__LINE__);return;}
     }
-    if(w.paramPanel && g_editMode && preset_mouse_down(w,ux,uy))return;
+    if(w.paramPanel && g_editMode && preset_mouse_down(w,ux,uy)){traceReturn(__LINE__);return;}
     if(w.paramPanel && g_editMode) {
         ShaderModule* m=panel_module(w);
         if(m && !m->controls.empty()) {
             ParamLayout p=param_layout(w,(int)m->controls.size());
             if(param_inside(p,ux,uy)) {
                 if(ev.button==SDL_BUTTON_LEFT)param_interact_down(w,ux,uy);
-                return; // no mapping/pie interactions inside the panel
+                {traceReturn(__LINE__);return;} // no mapping/pie interactions inside the panel
             }
         }
     }
@@ -18726,23 +21165,22 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
                     sizeof(INFLUENCE_ITEMS)/sizeof(INFLUENCE_ITEMS[0]),clicked);
                 fprintf(stderr,"[Pie] Rechtsklick: %s\n",clicked->source.c_str());
             }else{
-                pie_open_items(w,mx,my,ASSIGN_EMPTY_ITEMS,
-                    sizeof(ASSIGN_EMPTY_ITEMS)/sizeof(ASSIGN_EMPTY_ITEMS[0]));
+                pie_open_background(w,mx,my,true);
             }
-            return;
+            {traceReturn(__LINE__);return;}
         }
         // Left mouse in Z mode also edits mapping: selecting a visible source
         // must NOT swallow the corner, rotation and quad-drag handlers.
         if(ev.button==SDL_BUTTON_LEFT){
             const int index=pick_influence_layer(w,mx,my,0);
-            if(index>=0)w.activeLayer=index;
+            if(index>=0)select_layer_ptr(w,w.layers[index]);
             // Geometry handle hit-tests immediately below will bring to front
             // only when actually dragging a corner or the quad itself.
         }
     }
     if (ev.button == SDL_BUTTON_RIGHT) {
-        if (g_secretMode && !g_editMode) return; // no pie in secret mode
-        if (w.pie.active) { pie_close(w); return; }
+        if (g_secretMode && !g_editMode) {traceReturn(__LINE__);return;} // no pie in secret mode
+        if (w.pie.active) { pie_close(w); {traceReturn(__LINE__);return;} }
         // A single right-click targets the source actually under the mouse.
         // ALT+right-click may preserve an intentionally selected lower source.
         Layer* clicked=nullptr;
@@ -18774,9 +21212,9 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
             fprintf(stderr,"[Pie] Rechtsklick: %s\n",clicked->source.c_str());
         }
         pie_open_context(w,mx,my,clicked);
-        return;
+        {traceReturn(__LINE__);return;}
     }
-    if (ev.button != SDL_BUTTON_LEFT) return;
+    if (ev.button != SDL_BUTTON_LEFT) {traceReturn(__LINE__);return;}
 
     // Pie-Interaktion: inverse transform to match the scaled GL menu.
     if (w.pie.active) {
@@ -18850,21 +21288,32 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
             }
         } else {
             int h = pie_items_hit(w, mx, my);
+            if(pm_input_trace_enabled())fprintf(stderr,"[INPUT] executing pie hit=%d label=%s\n",h,h>=0&&h<lv.n&&lv.items?lv.items[h].label:"-");
             if (h == -2) {
                 if(!pie_pop(w)) {pie_close(w);set_edit_mode_global(!g_editMode);}
             }
             else if (h >= 0) pie_execute(w, lv.items[h].action);
             else pie_close(w);
         }
-        return;
+        {traceReturn(__LINE__);return;}
+    }
+
+    // The lock belongs to the physical output under the cursor, regardless
+    // of which output owns the source. Check before ALL geometry hit tests
+    // (including shared/cross-output media, crop and full-format).
+    // Menus, paint, and the explicit Z assignment mode keep their old behavior.
+    if(w.projectionLocked && !g_assignMode){
+        w.projectionLockWarning=true;w.projectionLockWarningTick=SDL_GetTicks();
+        w.mouseX=ev.x;w.mouseY=ev.y;
+        traceReturn(__LINE__);return;
     }
 
     if(g_editMode && ev.button==SDL_BUTTON_LEFT){
         if(Layer* source=media_fullformat_hit(w,mx,my)){
-            if(source->canvasLocked){warn_media_locked(source->source);return;}
+            if(source->canvasLocked){warn_media_locked(source->source);{traceReturn(__LINE__);return;}}
             layout_capture_undo();
             toggle_media_fullformat(w,*source,(SDL_GetModState()&KMOD_SHIFT)!=0);
-            return;
+            {traceReturn(__LINE__);return;}
         }
     }
     const EdgePick cp=pick_media_crop(w,mx,my);
@@ -18874,7 +21323,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
         w.dragLayer=cp.layer;w.dragCorner=cp.edge;w.dragMode=DRAG_CROP;
         w.dragStartX=mx;w.dragStartY=my;
         for(int i=0;i<4;i++){w.dragStartCorners[i]=l.corners[i];w.cropStartUV[i]=l.sourceUV[i];}
-        SDL_CaptureMouse(SDL_TRUE);return;
+        SDL_CaptureMouse(SDL_TRUE);{traceReturn(__LINE__);return;}
     }
     // A source can be selected and moved directly on ANY output it covers.
     // No duplicate mapping instance is created when it crosses a display edge.
@@ -18891,7 +21340,8 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
         if(!shared)shared=canvas_media_pick_on_output(w,mx,my,&handle);
         const bool foreign=shared && std::find(w.layers.begin(),w.layers.end(),shared)==w.layers.end();
         if(foreign){
-            if(shared->canvasLocked){warn_media_locked(shared->source);return;}
+            select_layer_ptr(w,shared);
+            if(shared->canvasLocked){warn_media_locked(shared->source);{traceReturn(__LINE__);return;}}
             if(ev.clicks==2 && handle>=0){
                 layout_capture_undo();
                 shared->canvasFreeScale=!shared->canvasFreeScale;
@@ -18899,7 +21349,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
                 save_state(g_statePath,true);
                 fprintf(stderr,"[Mapping] Fremde Ebene: Ecke freies Skalieren %s\n",
                         shared->canvasFreeScale?"AN":"AUS");
-                return;
+                {traceReturn(__LINE__);return;}
             }
             Vec2 start;
             if(canvas_media_screen_to_uv(w,mx,my,start)){
@@ -18908,14 +21358,10 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
                 w.externalCorner=handle;w.externalStartUV=start;
                 for(int k=0;k<4;k++)w.externalStartCorners[k]=shared->canvasCorners[k];
                 SDL_CaptureMouse(SDL_TRUE);
-                return;
+                {traceReturn(__LINE__);return;}
             }
         }else w.externalMedia=nullptr;
     }
-    // Gesperrter Projektor: kein Verschieben von Quad, Eckpunkten,
-    // Rotations-/Maskengriffen. Globale Maske darf weiterhin bemalt werden.
-    if(w.projectionLocked && projection_layer(w) && !g_assignMode)return;
-
     // Flip-Zone (not in secret mode)
     EdgePick ep = pick_edge(w, mx, my, 30.0f);
     if (!g_secretMode && ep.layer >= 0) {
@@ -18930,25 +21376,25 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
             layout_capture_undo();
             int newIdx = bring_to_front(w, ep.layer);
             Layer& l = *w.layers[newIdx];
-            if(l.canvasLocked){warn_media_locked(l.source);return;}
+            if(l.canvasLocked){warn_media_locked(l.source);{traceReturn(__LINE__);return;}}
             if (ep.edge == 1 || ep.edge == 3) l.flipX = !l.flipX;
             else                              l.flipY = !l.flipY;
-            return;
+            {traceReturn(__LINE__);return;}
         }
     }
 
     // Handle
-    Pick pc = pick_corner(w, mx, my, 26.0f, ev.clicks==2);
+    Pick pc = pick_corner(w, mx, my, ev.which==pm_touch::mouseId?36.0f:26.0f, ev.clicks==2);
     if (pc.corner >= 0) {
         layout_capture_undo();
         int newIdx = bring_to_front(w, pc.layer);
         Layer& l = *w.layers[newIdx];
-        if(l.canvasLocked){warn_media_locked(l.source);return;}
+        if(l.canvasLocked){warn_media_locked(l.source);{traceReturn(__LINE__);return;}}
         // Third rapid click must NOT toggle back to scale (SDL click count 3).
         if (ev.clicks == 2) l.mode = (l.mode == LM_SCALE) ? LM_TRANSFORM : LM_SCALE;
         if (l.mode == LM_SCALE) begin_scale(w, newIdx, pc.corner);
         else                    begin_corner_drag(w, newIdx, pc.corner);
-        return;
+        {traceReturn(__LINE__);return;}
     }
 
     // Masken-Handle (Raute an Ecke unten-rechts) - not in secret mode
@@ -18961,7 +21407,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
         w.activeLayer = newIdx;
         SDL_Keymod mod = SDL_GetModState();
         w.maskShiftDrag = (mod & KMOD_SHIFT) != 0;
-        return;
+        {traceReturn(__LINE__);return;}
     }
 
     // Rotation (auch im Secret-Mode erlaubt)
@@ -18969,9 +21415,9 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
     if (pcRot.corner >= 0 && !point_in_quad(w.layers[pcRot.layer]->corners, mx, my)) {
         layout_capture_undo();
         int newIdx = bring_to_front(w, pcRot.layer);
-        if(w.layers[newIdx]->canvasLocked){warn_media_locked(w.layers[newIdx]->source);return;}
+        if(w.layers[newIdx]->canvasLocked){warn_media_locked(w.layers[newIdx]->source);{traceReturn(__LINE__);return;}}
         begin_rotate(w, newIdx, mx, my);
-        return;
+        {traceReturn(__LINE__);return;}
     }
 
     // Quad-Move: Alt+click can edit the explicitly selected lower quad.
@@ -18980,10 +21426,11 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
        w.activeLayer<int(w.layers.size()) && !w.layers[w.activeLayer]->canvasLocked &&
        point_in_quad(w.layers[w.activeLayer]->corners,mx,my))ql=w.activeLayer;
     if(ql<0)ql=pick_quad(w,mx,my);
+    if(pm_input_trace_enabled())fprintf(stderr,"[INPUT] selected quad=%d\n",ql);
     if (ql >= 0) {
         layout_capture_undo();
         int newIdx = bring_to_front(w, ql);
-        if(w.layers[newIdx]->canvasLocked){warn_media_locked(w.layers[newIdx]->source);return;}
+        if(w.layers[newIdx]->canvasLocked){warn_media_locked(w.layers[newIdx]->source);{traceReturn(__LINE__);return;}}
         w.dragMode = DRAG_QUAD;
         w.dragLayer = newIdx;
         w.dragStartX = mx; w.dragStartY = my;
@@ -19054,6 +21501,8 @@ static void handle_mouse_motion(Window& w, const SDL_MouseMotionEvent& ev) {
         return; // while placing, never drag the media layer underneath
     }
     if(w.paintMode && g_editMode){mask_paint_move(w,mx,my);return;}
+    if(w.projectionLocked && !g_assignMode && !w.overview &&
+       (w.externalDrag || (w.dragMode!=DRAG_NONE && w.dragMode!=DRAG_SLIDER)))return;
     if(w.externalDrag){canvas_media_update_external(w,mx,my);return;}
     if(w.overview && (g_editMode || w.isOverviewTool)){
         if(w.overviewEdgeDrag){overview_edge_set(w,mx);return;}
@@ -19253,13 +21702,22 @@ int main(int argc, char** argv) {
         else if (a == "--fresh")    freshStart = true;
         else if (a == "--vsync")    g_enableVsync = true;
         else if (a == "--no-vsync") g_enableVsync = false;
-        else if (a == "--max-fps" && i+1<argc) g_hostFpsCap=std::clamp(std::atoi(argv[++i]),0,240);
+        else if (a == "--max-fps" && i+1<argc){g_hostFpsCap=std::clamp(std::atoi(argv[++i]),0,240);g_fpsMode=g_hostFpsCap;}
         else if (a == "--canvas" && i+1<argc) {int cw=0,ch=0;if(sscanf(argv[++i],"%dx%d",&cw,&ch)==2 && cw>=64 && ch>=64 && cw<=32768 && ch<=32768){g_canvasW=cw;g_canvasH=ch;}else fprintf(stderr,"--canvas erwartet z.B. 6000x3000\n");}
         else if (a == "--state-file" && i + 1 < argc) stateFileOverride = argv[++i];
         else if (a == "--serial-port" && i+1 < argc) g_serialPort = argv[++i];
         else if (a == "--camera-device" && i+1 < argc) cameraDeviceOverride = argv[++i];
         else if (a == "--camera-source" && i+1 < argc) cameraDeviceOverride = argv[++i];
         else if (a == "--import-image" && i+1 < argc) startupImagePath = argv[++i];
+        else if (a == "--serial-protocol" && i+1<argc){
+            std::string p=argv[++i];if(p!="legacy"&&p!="meshlink"){fprintf(stderr,"--serial-protocol meshlink|legacy\n");return 2;}g_serialLegacy=p=="legacy";
+        }
+        else if (a == "--esp-function" && i+1<argc){
+            std::string fn=argv[++i];if(fn!="0"&&fn!="70"){fprintf(stderr,"--esp-function 0|70\n");return 2;}g_meshRouting.default_target=fn=="0"?pm_meshlink::target_global:pm_meshlink::target_event;
+        }
+        else if(a=="--mopper-instance"&&i+1<argc){
+            std::string n=argv[++i];int v=std::atoi(n.c_str());if(!pm_meshlink::valid_instance(v)||n!=std::to_string(v)){fprintf(stderr,"--mopper-instance 1..10\n");return 2;}g_meshRouting.instance=v;
+        }
         else if (a == "--serial-reset") g_serialReset = true;
         else if (a == "--mic-threshold" && i+1<argc){
             micThresholdCli=true;
@@ -19271,7 +21729,7 @@ int main(int argc, char** argv) {
         else if (a == "--window"  && i + 1 < argc) windowDisplays.push_back(std::atoi(argv[++i]));
         else if (a == "--display" && i + 1 < argc) windowDisplays.push_back(std::atoi(argv[++i]));
         else if (a == "--help" || a == "-h") {
-            fprintf(stderr, "Benutzung: %s [--windowed] [--fresh] [--state-file PFAD] [--canvas 6000x3000] [--import-image /pfad/karte.png] [--camera-device /dev/video0|test] [--vsync] [--max-fps N] [--serial-port /dev/ttyUSB0] [--serial-reset] [--window N ...] [quelle ...]\n", argv[0]);
+            fprintf(stderr, "Benutzung: %s [--windowed] [--fresh] [--state-file PFAD] [--canvas 6000x3000] [--import-image /pfad/karte.png] [--camera-device /dev/video0|test] [--vsync] [--max-fps N] [--serial-port /dev/ttyUSB0] [--serial-reset] [--serial-protocol meshlink|legacy] [--esp-function 0|70] [--mopper-instance 1..10] [--window N ...] [quelle ...]\n", argv[0]);
             return 0;
         }
         else videoArgs.push_back(a);
@@ -19324,6 +21782,7 @@ int main(int argc, char** argv) {
     }else g_statePath=stateFileOverride;
     g_shutdownConfiguredMinutes=pm_shutdown::load_minutes();
     pm_load_pie_size();
+    pm_load_pie_mode();
     pm_ui_scale_load();
     pm_cursor::load(g_cursorSettings);
     g_welcomeHintStart=SDL_GetTicks();
@@ -19397,26 +21856,22 @@ int main(int argc, char** argv) {
             else { delete l;fprintf(stderr,"[Projektoren] Konnte Quelle nicht nachladen: Display %d\n",out->displayIdx); }
         }
     }
-    // v10/v0.9.3.3 hatte Editor UND Ausgabe auf demselben physischen Monitor.
-    // Den Mapping-Layer uebernehmen, dann das redundante Fenster entfernen.
-    // Dadurch bleiben UV-Ausschnitt und Vierpunktkorrektur erhalten.
-    if(g_editor) {
-        Window* duplicate=nullptr;
-        for(Window* w:g_windows)
-            if(!w->isEditor && w->displayIdx==g_editor->displayIdx){duplicate=w;break;}
-        if(duplicate) {
-            const Layer* old=projection_layer(*duplicate);
-            if(ensure_editor_projection_layer(*g_editor,old)) {
-                remove_window(duplicate);
+    // Older versions could clamp an absent output to display 0 and could
+    // delete its whole layer list when migrating a shader. Preserve all layers;
+    // only the editor is visible on its physical monitor.
+    if(g_editor && !g_editor->editorOutputLayer && !has_canvas_media()){
+        for(Window* w:g_windows)if(!w->isEditor && w->outputEnabled && w->displayIdx==g_editor->displayIdx){
+            const Layer* old=projection_layer(*w);
+            if(old && old->shaderModule && ensure_editor_projection_layer(*g_editor,old))
                 set_editor_projection(*g_editor,true,false);
-                fprintf(stderr,"[Migration] Editor und Hauptprojektion zusammengelegt\n");
-            }
+            break;
         }
     }
+    pm_reconcile_outputs(true);
     if(g_editor && g_legacyEditorDisplay>=0) {
         if(!display_active(g_legacyEditorDisplay))
             toggle_display_projection(*g_editor,g_legacyEditorDisplay);
-        for(Window* out:g_windows) if(!out->isEditor && !out->fullscreen)
+        for(Window* out:g_windows) if(!out->isEditor && out->outputEnabled && !out->fullscreen)
             toggle_fullscreen(*out);
         arrange_projection_sources();
         save_state(g_statePath);
@@ -19426,7 +21881,7 @@ int main(int argc, char** argv) {
             toggle_display_projection(*g_editor,d);
         SDL_RaiseWindow(g_editor->sdl);
     }
-    fprintf(stderr, "MOPPER v1.3.5: O oeffnet ein frei bewegliches Uebersichtsfenster (keine Hauptansicht-Zuweisung).\n");
+    fprintf(stderr, "MOPPER: O oeffnet ein frei bewegliches Uebersichtsfenster (keine Hauptansicht-Zuweisung).\n");
 
     // Activate a previously saved camera only after the GPU owner source exists.
     if(g_camera.enabled){
@@ -19478,13 +21933,61 @@ int main(int argc, char** argv) {
         fprintf(stderr,"[SYSTEM] Gespeicherter Abschalt-Timer: %d Minuten ab Programmstart.\n",
                 g_shutdownConfiguredMinutes);
 
+    {std::error_code ec;if(std::filesystem::exists(remote_enabled_path(),ec)&&pm_project::ready(g_sessionManager.project_root)){
+        if(g_remote.start(".",(g_sessionManager.project_root/"remote-uploads").string(),!pm_project::is_default(g_sessionManager.project_root)))g_remote.qrVisible=false;
+    }}
+    // Optional compositor-side cursor hiding for labwc: configured explicitly by the user.
+    std::error_code cursorEc;
+    bool labwcHidePending=!startWindowed && std::getenv("WAYLAND_DISPLAY") &&
+        std::filesystem::is_regular_file(pm_cursor::path().parent_path()/"labwc-hide-cursor",cursorEc);
+    const uint32_t cursorStartupTick=SDL_GetTicks();
     bool running = true;
     while (running) {
+        if(labwcHidePending && SDL_GetTicks()-cursorStartupTick>=1000u){
+            labwcHidePending=false;
+            if(!g_editMode && std::system("pgrep -u $(id -u) -x labwc >/dev/null 2>&1")==0){
+                // No root or system-wide cursor theme changes. A real mouse movement restores labwc's cursor.
+                g_spawn_command_line_async("timeout 2s wtype -M alt -M logo -P h -p h -m logo -m alt",nullptr);
+            }
+        }
+        if(pm_avahi::setup().poll()){
+            auto& job=pm_avahi::setup();
+            fprintf(stderr,"[REMOTE] Avahi-Installation: %s · %s\n",job.result==0?"OK":"FEHLGESCHLAGEN / ABGEBROCHEN",job.log.c_str());
+            if(g_timelineTool)timeline_set_pinned(*g_timelineTool,g_timelineTool->timelinePinned);
+        }
+        if(pm_depth_host::setup().poll()){
+            auto& job=pm_depth_host::setup();
+            fprintf(stderr,"[Depth KI] %s · %s\n",job.detail.c_str(),job.log().c_str());
+            for(Window* owner:g_windows)for(Layer* l:owner->layers)if(l->depthFx.mode==1)l->depthRunner.reset();
+            if(g_timelineTool)timeline_resize_to_sections(*g_timelineTool);
+        }
+        pm_project_poll_dialog();
         if (g_shouldExit || g_restartAfterUpdate || !g_pendingSessionPath.empty()) { running = false; break; }
-        if(g_mediaJob.pid<=0){remote_tick();pm_preview_tick();} // freeze edits while snapshot is being converted
-        if(g_mediaJob.pid<=0)physarum_auto_tick(); // check live beamer bounds; rebuild only on actual changes
+        if(g_remote.qrVisible && SDL_GetTicks()-g_remote.qrStartTick>=10000u){
+            g_remote.qrVisible=false;g_remoteQrWaitForRelease=false;
+        }
+        g_remote.expirePinDisplay(SDL_GetTicks());
+        if(!pm_project_dialog_busy()){remote_tick();if(g_mediaJob.pid<=0){pm_preview_tick();replacement_tick();}} // freeze edits while snapshot is being converted
+        if(g_mediaJob.pid<=0 && !pm_project_dialog_busy())physarum_auto_tick(); // check live beamer bounds; rebuild only on actual changes
         // Triggered by saved per-launch duration or SYSTEM -> ABSCHALTEN -> JA.
         // A terminated process cannot shut down the system; a new start re-arms it.
+        if(!g_remotePowerRequest.empty()){
+            const bool reboot=g_remotePowerRequest=="reboot";
+            g_remotePowerRequest.clear();
+            for(auto& group:g_shaderModules)for(auto& entry:group.second)
+                if(auto m=entry.second.lock())save_module_paint_mask(*m);
+            if(!save_state(g_statePath,false)){
+                g_remotePowerMessage="Session konnte nicht gespeichert werden; Systemaktion abgebrochen.";
+            }else{
+                g_remotePowerMessage=reboot?"Neustart angefordert":"Herunterfahren angefordert";
+                g_remote.publish(remote_status_json(),SDL_GetTicks());
+                const auto result=pm_system_power::request(reboot);
+                if(!result.ok)g_remotePowerMessage="Systemaktion fehlgeschlagen: "+result.detail;
+            }
+            fprintf(stderr,"[REMOTE SYSTEM] %s\n",g_remotePowerMessage.c_str());
+            ++g_remotePowerRevision;
+            g_remote.publish(remote_status_json(),SDL_GetTicks());
+        }
         if(g_shutdownTimer.expired()){
             g_shutdownTimer.cancel(); // exactly one attempt, even after an error
             fprintf(stderr,"[SYSTEM] Abschaltzeit erreicht; Projekt speichern und System herunterfahren.\n");
@@ -19504,13 +22007,31 @@ int main(int argc, char** argv) {
             }
         }
         SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
+        static pm_touch::Input touch;
+        while (touch.next(ev,g_touchEnabled,g_editMode && !g_confirmExit && !g_import.active,
+                          g_timelineTool?g_timelineTool->sdlId:0,
+                          g_remote.enabled && g_remote.qrVisible,
+                          !g_confirmExit && !g_import.active && !g_secretMode,
+                          [](Uint32 id){Window* w=window_from_id(id);return w && w->pie.active;})) {
+            if(pm_input_trace_enabled() && (ev.type==SDL_MOUSEBUTTONDOWN || ev.type==SDL_MOUSEBUTTONUP)){
+                Window* target=g_timelineTool && ev.button.windowID==g_timelineTool->sdlId?g_timelineTool:window_from_id(ev.button.windowID);
+                pm_input_trace_button("POLLED",ev.button,target);
+            }
+            // Keep WM resize/move/display processing and ping responses alive,
+            // but disallow editing the saved project while the chooser is open.
+            if(pm_project_dialog_busy()){
+                if(ev.type!=SDL_WINDOWEVENT && ev.type!=SDL_DISPLAYEVENT)continue;
+                if(ev.type==SDL_WINDOWEVENT && ev.window.event==SDL_WINDOWEVENT_CLOSE)continue;
+            }
             if(g_mediaJob.pid>0){
                 if(ev.type==SDL_KEYDOWN && ev.key.keysym.sym==SDLK_ESCAPE)pm_cancel_media_job();
                 if(ev.type==SDL_QUIT || (ev.type==SDL_WINDOWEVENT && ev.window.event==SDL_WINDOWEVENT_CLOSE))pm_cancel_media_job();
                 if(ev.type==SDL_WINDOWEVENT && ev.window.event==SDL_WINDOWEVENT_SIZE_CHANGED){
                     Window* v=g_timelineTool && ev.window.windowID==g_timelineTool->sdlId?g_timelineTool:window_from_id(ev.window.windowID);
-                    if(v){v->width=ev.window.data1;v->height=ev.window.data2;}
+                    if(v){
+                        if(v->isTimelineTool)timeline_accept_wm_size(*v,ev.window.data1,ev.window.data2);
+                        else {v->width=ev.window.data1;v->height=ev.window.data2;}
+                    }
                 }
                 if(ev.type==SDL_MOUSEBUTTONDOWN && ev.button.button==SDL_BUTTON_LEFT){
                     Window* v=g_timelineTool && ev.button.windowID==g_timelineTool->sdlId?g_timelineTool:window_from_id(ev.button.windowID);
@@ -19522,6 +22043,7 @@ int main(int argc, char** argv) {
             case SDL_DISPLAYEVENT:
                 fprintf(stderr,"[Display] Topologie geaendert (Index %d, Ereignis %u); O liest Live-Bounds neu.\n",
                         ev.display.display, unsigned(ev.display.event));
+                pm_reconcile_outputs();
                 if(g_overviewTool)g_overviewTool->overviewExtentReady=false;
                 {const float keep=g_uiScaleOverride;pm_ui_scale_load();g_uiScaleOverride=keep;}
                 if(g_timelineTool)pm_timeline_refresh_scale(*g_timelineTool);
@@ -19535,10 +22057,11 @@ int main(int argc, char** argv) {
                 if(g_timelineTool && ev.window.windowID==g_timelineTool->sdlId){
                     Window& t=*g_timelineTool;
                     switch(ev.window.event){
-                      case SDL_WINDOWEVENT_SIZE_CHANGED:
-                        t.width=pm_ui_scale::physical(ev.window.data1,1.f/t.toolUiScale);
-                        t.height=pm_ui_scale::physical(ev.window.data2,1.f/t.toolUiScale);
-                        break;
+                      case SDL_WINDOWEVENT_RESIZED:
+                      case SDL_WINDOWEVENT_SIZE_CHANGED: {
+                        int rawW=0,rawH=0;SDL_GetWindowSize(t.sdl,&rawW,&rawH);
+                        timeline_accept_wm_size(t,rawW,rawH);break;
+                      }
                       case SDL_WINDOWEVENT_MOVED:
 #if SDL_VERSION_ATLEAST(2,0,18)
                       case SDL_WINDOWEVENT_DISPLAY_CHANGED:
@@ -19550,7 +22073,7 @@ int main(int argc, char** argv) {
                         break;
                       case SDL_WINDOWEVENT_LEAVE:
                         t.hasMouse=false;
-                        SDL_ShowCursor(g_editMode ? SDL_ENABLE : SDL_DISABLE);
+                        SDL_ShowCursor(g_editMode && !g_remoteEditCursorSuppressed ? SDL_ENABLE : SDL_DISABLE);
                         break;
                       case SDL_WINDOWEVENT_CLOSE:close_timeline_tool();break;
                     }
@@ -19567,10 +22090,11 @@ int main(int argc, char** argv) {
                 case SDL_WINDOWEVENT_DISPLAY_CHANGED:
 #endif
                     if(w->isOverviewTool)pm_overview_sync_scale(*w);
+                    else if(w->outputEnabled || w->isEditor)pm_reconcile_outputs();
                     break;
                 case SDL_WINDOWEVENT_ENTER:
                     w->hasMouse = true;
-                    if(g_editMode)SDL_ShowCursor(SDL_ENABLE);
+                    SDL_ShowCursor(g_editMode&&!g_remoteEditCursorSuppressed?SDL_ENABLE:SDL_DISABLE);
                     break;
                 case SDL_WINDOWEVENT_LEAVE: w->hasMouse = false; break;
                 case SDL_WINDOWEVENT_CLOSE:
@@ -19583,6 +22107,11 @@ int main(int argc, char** argv) {
             }
             case SDL_KEYDOWN: {
                 const auto testKey=ev.key.keysym.sym;
+                if(testKey==SDLK_SPACE && !g_import.active && !g_confirmExit &&
+                   !(ev.key.keysym.mod & (KMOD_CTRL|KMOD_ALT|KMOD_GUI))){
+                    if(!ev.key.repeat)all_pause_set(!g_allPause);
+                    break;
+                }
                 if(!g_import.active && !g_confirmExit &&
                    (testKey==SDLK_x && !(ev.key.keysym.mod & (KMOD_SHIFT|KMOD_CTRL|KMOD_ALT|KMOD_GUI)))){
                     if(!ev.key.repeat)toggle_global_test_pattern();
@@ -19610,6 +22139,7 @@ int main(int argc, char** argv) {
                         if(target)handle_key(*target,SDLK_t,false,false,startWindowed,running);
                         break;
                     }
+                    if(ev.key.keysym.sym==SDLK_ESCAPE && g_timelineTool->timelineSourceMenu){g_timelineTool->timelineSourceMenu=0;break;}
                     if(ev.key.keysym.sym==SDLK_ESCAPE || ev.key.keysym.sym==SDLK_l)
                         close_timeline_tool();
                     break; // keine Editor-/Projektor-Kuerzel in der Zeitleiste
@@ -19650,19 +22180,14 @@ int main(int argc, char** argv) {
                 break;
             }
             case SDL_MOUSEBUTTONDOWN: {
+                g_remoteEditCursorSuppressed=false;
                 // Explicit release of the activation press is mandatory. This
                 // protects against a duplicate DOWN, slow frames, touchpad
                 // bounce and repeated SDL events from the same physical click.
-                if(g_remote.failed){
-                    g_remote.failed=false;
-                    g_remoteQrDismissClick=true;
-                    break;
-                }
                 if(g_remote.enabled && g_remote.qrVisible){
                     if(!g_remoteQrWaitForRelease &&
-                       (g_remote.qrReady || g_remote.qrError) &&
                        SDL_GetTicks()-g_remote.qrStartTick>=350){
-                        g_remote.qrVisible=false; // server remains running
+                        g_remote.qrVisible=false;g_remote.pinVisible=false;g_remote.qrPin.clear(); // server remains running
                         g_remoteQrDismissClick=true;
                         fprintf(stderr,"[REMOTE] QR durch neuen Mausklick geschlossen\n");
                     }
@@ -19676,7 +22201,13 @@ int main(int argc, char** argv) {
                     break;
                 }
                 Window* w = window_from_id(ev.button.windowID);
-                if(w && !calibration_output(*w)){auto e=ev.button;if(w->isOverviewTool){e.x=int(std::lround(e.x/w->toolUiScale));e.y=int(std::lround(e.y/w->toolUiScale));}handle_mouse_down(*w,e);} break;
+                if(w && !calibration_output(*w)){
+                    auto e=ev.button;if(w->isOverviewTool){e.x=int(std::lround(e.x/w->toolUiScale));e.y=int(std::lround(e.y/w->toolUiScale));}
+                    pm_input_trace_button("DISPATCH",e,w);
+                    handle_mouse_down(*w,e);
+                    if(pm_input_trace_enabled())pm_input_trace_button("AFTER",e,window_from_id(e.windowID));
+                }else if(pm_input_trace_enabled())fprintf(stderr,"[INPUT] DOWN not dispatched: missing window or calibration\n");
+                break;
             }
             case SDL_MOUSEBUTTONUP: {
                 if(g_remoteQrWaitForRelease){
@@ -19689,8 +22220,9 @@ int main(int argc, char** argv) {
                     Window& t=*g_timelineTool;
                     if(ev.button.button==SDL_BUTTON_LEFT){
                         if(t.toolTab==pm_tool_tabs::FFT)fft_up(t,ev.button.x/t.toolUiScale,ev.button.y/t.toolUiScale);
+                        else if(t.toolTab==0)tl_up(t,ev.button.x/t.toolUiScale,ev.button.y/t.toolUiScale);
                         timeline_source_drag_up(t);
-                        t.timelineTitleDragging=false;
+                        t.timelineTitleDragging=false;t.toolResizeActive=false;
                         if(t.timelineDrag==10)timeline_apply_drag(t,
                             pm_ui_scale::logical(float(ev.button.x),t.toolUiScale),
                             pm_ui_scale::logical(float(ev.button.y),t.toolUiScale));
@@ -19704,11 +22236,11 @@ int main(int argc, char** argv) {
                 if(w){auto e=ev.button;if(w->isOverviewTool){e.x=int(std::lround(e.x/w->toolUiScale));e.y=int(std::lround(e.y/w->toolUiScale));}handle_mouse_up(*w,e);} break;
             }
             case SDL_MOUSEWHEEL: {
+                if(ev.wheel.x || ev.wheel.y)g_remoteEditCursorSuppressed=false;
                 if(g_remote.enabled && g_remote.qrVisible){
                     const int d=ev.wheel.y*(ev.wheel.direction==SDL_MOUSEWHEEL_FLIPPED?-1:1);
                     if(d)g_remote.qrSide=std::clamp(int(std::lround(
                         g_remote.qrSide*std::pow(1.12,double(d)))),110,620);
-                    g_remoteQrWindow=ev.wheel.windowID;
                     break; // no accidental media/pie zoom while pairing
                 }
                 if(g_timelineTool && ev.wheel.windowID==g_timelineTool->sdlId){
@@ -19727,7 +22259,7 @@ int main(int argc, char** argv) {
                     }else{
                         // full content size is computed once from section state
                         const float overall=43.f+(t.toolTab==0 ?
-                            35.f+ui.sourceRowsHeight+35.f+(t.timelineSectionOpen?306.f:0.f)+7.f : 0.f)
+                            35.f+ui.sourceRowsHeight+35.f+(t.timelineSectionOpen?(306.f+(t.timelineTriggersOpen?52.f:26.f)):0.f)+7.f : 0.f)
                             +tool_controls_height(t)+9.f;
                         const float maxScroll=std::max(0.f,overall-ui.totalHeight);
                         t.toolScroll=std::clamp(t.toolScroll-float(ev.wheel.y)*42.f,0.f,maxScroll);
@@ -19855,14 +22387,14 @@ int main(int argc, char** argv) {
                 break;
             }
             case SDL_MOUSEMOTION: {
-                if(g_remote.enabled && g_remote.qrVisible)
-                    g_remoteQrWindow=ev.motion.windowID;
+                if(ev.motion.xrel || ev.motion.yrel)g_remoteEditCursorSuppressed=false;
                 if(g_timelineTool && ev.motion.windowID==g_timelineTool->sdlId){
                     Window& t=*g_timelineTool;
                     t.mouseX=int(std::lround(ev.motion.x/t.toolUiScale));
                     t.mouseY=int(std::lround(ev.motion.y/t.toolUiScale));
-                    if(t.toolTab==pm_tool_tabs::FFT)fft_motion(t,float(t.mouseX),float(t.mouseY));
-                    else timeline_mouse_motion(t,float(t.mouseX),float(t.mouseY));
+                    if(t.toolResizeActive || t.timelineTitleDragging)timeline_mouse_motion(t,float(t.mouseX),float(t.mouseY));
+                    else if(t.toolTab==pm_tool_tabs::FFT)fft_motion(t,float(t.mouseX),float(t.mouseY));
+                    else if(!tl_motion(t,float(t.mouseX),float(t.mouseY)))timeline_mouse_motion(t,float(t.mouseX),float(t.mouseY));
                     break;
                 }
                 Window* w = window_from_id(ev.motion.windowID);
@@ -19880,6 +22412,7 @@ int main(int argc, char** argv) {
         if(!g_pendingSessionPath.empty())break;
         if(g_mediaJob.pid>0){
             // Freeze projection/decoder/trigger processing and render only a lightweight progress view.
+            for(auto& entry:g_tlTracks)entry.second.live.wasRunning=false;
             auto progress=[&](Window* v){
                 if(!v || !v->sdl || !(SDL_GetWindowFlags(v->sdl)&SDL_WINDOW_SHOWN))return;
                 SDL_GL_MakeCurrent(v->sdl,v->gl);int dw=0,dh=0;SDL_GL_GetDrawableSize(v->sdl,&dw,&dh);glViewport(0,0,dw,dh);
@@ -19891,11 +22424,20 @@ int main(int argc, char** argv) {
             {std::lock_guard<std::mutex> lock(g_espMtx);g_espTriggerQueue.clear();}g_fftEvents.clear();
             SDL_Delay(80);continue;
         }
+        // SDL may send topology events during a conversion or only window moves.
+        // Check the physical assignment at low rate too (no rendering work here).
+        {static uint32_t lastOutputs=0;const uint32_t now=SDL_GetTicks();
+         if(now-lastOutputs>=1000u){lastOutputs=now;pm_reconcile_outputs();}}
         pm_media_advice_tick();
         const uint64_t loopStart=SDL_GetPerformanceCounter();
         ++g_hostFrame;
+        all_pause_apply();
+        // The synthetic timeline crosses its final marker before a one-shot is hidden.
+        tl_live_tick();
         // Live-/Foto-Trigger koennen ohne GStreamer-EOS auslaufen.
         for(Window* win:g_windows)for(Layer* lp:win->layers){
+            if((lp->manualPauseActive||lp->pausedByAll) && tl_playable(*lp))continue;
+            layer_tick_trigger_wait(*lp);
             layer_tick_loop_pause(*lp);
             layer_tick_timed_trigger(*lp);
             layer_tick_mic_switch(*lp);
@@ -19906,11 +22448,17 @@ int main(int argc, char** argv) {
         for (Window* win : g_windows) {
             SDL_GL_MakeCurrent(win->sdl, win->gl);
             for (Layer* lp : win->layers) {
-                layer_poll_bus(*lp);
+                if(!(lp->manualPauseActive||lp->pausedByAll) || !tl_playable(*lp))layer_poll_bus(*lp);
                 if (!lp->isShader) layer_upload_frame(*lp, win->width, win->height);
             }
         }
 
+        // Once per logical source, irrespective of projector count.
+        if(!g_tlTracks.empty()){
+            std::set<uint64_t> seen;
+            for(Window* w:g_windows)for(Layer* l:w->layers)if(l->visible&&!l->paused&&tl_playable(*l)&&seen.insert(l->sourceGroup).second)tl_emit(*l,l->currentPos);
+            for(auto& entry:g_tlTracks)if(!seen.count(entry.first))entry.second.reset();
+        }
         // Initialize world quads once after sources and projectors exist.
         // Old v18 projects are converted without moving the original media.
         canvas_media_initialize_all();
@@ -19957,10 +22505,23 @@ int main(int argc, char** argv) {
 
         const uint64_t afterSimulation=SDL_GetPerformanceCounter();
         // Phase C: Alle Projektoren lesen jetzt denselben Simulationsstand.
+        int visibleOutputCount=0,visibleOutputIndex=0;
+        for(Window* v:g_windows)if(!v->isOverviewTool&&!v->isTimelineTool &&
+            (v->isEditor||v->outputEnabled))++visibleOutputCount;
+        if(g_remotePreviewPath!=g_remote.statusPath){
+            if(!g_remotePreviewPath.empty())for(Window* v:g_windows){const auto p=g_remotePreviewPath+".preview."+std::to_string(v->sdlId);::unlink(p.c_str());::unlink((p+".new").c_str());}
+            g_remotePreviewPath=g_remote.statusPath;
+        }
+        const auto previewEligible=[](const Window& v){return !v.isOverviewTool&&!v.isTimelineTool&&v.outputEnabled;};
+        int previewCount=0;for(Window* v:g_windows)if(previewEligible(*v)&&(!g_remotePreviewTarget||v->sdlId==g_remotePreviewTarget))++previewCount;
         for (size_t wi = 0; wi < g_windows.size(); ++wi) {
             Window& w = *g_windows[wi];
             // Ausgeschaltete Ausgaenge sind weiterhin geladen und gespeichert,
             // aber kosten keinen Swap und keinen zusaetzlichen Renderpass.
+            const bool previewSelected=previewEligible(w)&&(!g_remotePreviewTarget||w.sdlId==g_remotePreviewTarget);
+            if((!previewSelected||!g_remote.enabled||SDL_GetTicks()-g_remotePreviewLease>=1500u||!g_remotePreviewMode)&&g_remotePreviews.count(w.gl)){
+                SDL_GL_MakeCurrent(w.sdl,w.gl);g_remotePreviews.at(w.gl).release(w.gl);g_remotePreviews.erase(w.gl);
+            }
             if(w.isOverviewTool){if(!overview_tool_visible())continue;}
             else if(!w.isEditor && !w.outputEnabled)continue;
             SDL_GL_MakeCurrent(w.sdl, w.gl);
@@ -19974,17 +22535,37 @@ int main(int argc, char** argv) {
                 lp->texH = lp->shaderModule->height;
                 lp->isYUV = false;
             }
-            render_window(w, (int)wi, (int)g_windows.size());
+            render_window(w, w.isOverviewTool?0:visibleOutputIndex++, visibleOutputCount);
+            if(previewSelected){
+                const uint32_t now=SDL_GetTicks();
+                int mode=(g_remote.enabled && now-g_remotePreviewLease<1500u)?g_remotePreviewMode:0;
+                const float target=g_hostFpsCap>0?float(g_hostFpsCap):30.f;
+                if(mode==4)mode=(g_fps>=target*.95f?2:1);
+                if(g_fps>0 && g_fps<target*.85f)mode=std::min(mode,1);
+                if(g_fps>0 && g_fps<target*.55f)mode=0;
+                const int sides[]={0,320,480,720}, rates[]={0,5,15,25};
+                int dw=0,dh=0;SDL_GL_GetDrawableSize(w.sdl,&dw,&dh);
+                const int side=mode?std::max(1,int(sides[mode]/std::sqrt(double(std::max(1,previewCount))))):0;
+                if(mode||g_remotePreviews.count(w.gl))g_remotePreviews[w.gl].tick(w.gl,dw,dh,side,rates[mode],now,g_remote.statusPath.empty()?"":g_remote.statusPath+".preview."+std::to_string(w.sdlId));
+            }
             if(!calibration_output(w)){pm_draw_media_progress(w);remote_qr_draw(w);}
             SDL_GL_SwapWindow(w.sdl);
         }
         // Ein einziges Werkzeugfenster auf beliebigem Kontrollmonitor.
         // Nicht im Projektor-Vektor: keine Medienkopien, keine zusaetzlichen
         // Ausgaenge, kein versehentliches Vollbild auf dem Kontrollmonitor.
-        if(timeline_tool_visible()){
+        static uint32_t lastToolDraw=0;
+        static bool toolWasVisible=false;
+        const bool toolVisible=timeline_tool_visible();
+        const uint32_t toolNow=SDL_GetTicks();
+        const bool toolInteracting=toolVisible && (g_timelineTool->toolDragging>=0 || g_timelineTool->timelineDrag>=0 ||
+            g_timelineTool->timelineSourceDragFrom>=0 || g_timelineTool->timelineTitleDragging || g_timelineTool->toolResizeActive);
+        const uint32_t toolInterval=toolInteracting?33u:50u;
+        if(toolVisible && (!toolWasVisible || uint32_t(toolNow-lastToolDraw)>=toolInterval)){
+            lastToolDraw=toolNow;
             Window& t=*g_timelineTool;
             tool_sync_tab(t);
-            if(int(std::ceil(timeline_layout(t).totalHeight))!=t.height)
+            if(t.toolManualHeight || int(std::ceil(timeline_layout(t).totalHeight))!=t.height)
                 timeline_resize_to_sections(t); // Medien kamen hinzu oder wurden entfernt.
             SDL_GL_MakeCurrent(t.sdl,t.gl);
             int drawableW=0,drawableH=0;
@@ -19997,7 +22578,7 @@ int main(int argc, char** argv) {
             glMatrixMode(GL_MODELVIEW);glLoadIdentity();
             // Hover nur ohne laufenden Zieh-Vorgang, sonst flackern Nachbarn.
             const bool uiDragging=t.toolDragging>=0 || t.timelineDrag>=0 ||
-                t.timelineSourceDragFrom>=0 || t.timelineTitleDragging;
+                t.timelineSourceDragFrom>=0 || t.timelineTitleDragging || t.toolResizeActive;
             if(t.hasMouse && !uiDragging){g_uiHoverX=float(t.mouseX);g_uiHoverY=float(t.mouseY);}
             draw_timeline_shell(t); // tab bar never scrolls
             glEnable(GL_SCISSOR_TEST);
@@ -20005,18 +22586,24 @@ int main(int argc, char** argv) {
                 std::max(0,int(std::lround((t.height-42)*float(drawableH)/std::max(1,t.height)))));
             draw_timeline_panel(t);
             tool_draw_extra(t);
+            if(t.toolTab==0&&t.timelineSectionOpen)tl_draw(t);
+            draw_timeline_source_menu(t);
             glDisable(GL_SCISSOR_TEST);
+            // Visible resize corner; content is still scrollable at any height.
+            for(int i=0;i<3;i++)ui::line(t.width-4.f-4*i,t.height-3.f,t.width-3.f,t.height-4.f-4*i,1.3f,ui::TEXT_MUTE);
             g_uiHoverX=g_uiHoverY=-1.e9f; // andere Fenster zeigen keinen Hover
-            if(t.hasMouse && !g_remote.qrVisible)draw_timeline_cursor(t);
+            // The compositor's cursor stays responsive independent of tool redraw rate.
             remote_qr_draw(t);
             pm_draw_media_progress(t);
             SDL_GL_SwapWindow(t.sdl);
         }
+        toolWasVisible=toolVisible;
         {
             // Genau EIN Zeiger: Zeichnet MAPPER selbst ein Fadenkreuz oder einen
             // Pfeil, bleibt der Systemzeiger aus. Ohne eigenen Zeiger (z. B. ueber
             // dem Parameter-Panel) erscheint er im EDIT-Modus wie bisher.
-            const int wanted=g_ownCursorDrawn?SDL_DISABLE:(g_editMode?SDL_ENABLE:SDL_DISABLE);
+            const bool overTool=toolVisible && SDL_GetMouseFocus()==g_timelineTool->sdl;
+            const int wanted=g_remoteEditCursorSuppressed?SDL_DISABLE:overTool?SDL_ENABLE:(g_ownCursorDrawn?SDL_DISABLE:(g_editMode&&!g_remoteEditCursorSuppressed?SDL_ENABLE:SDL_DISABLE));
             if(SDL_ShowCursor(SDL_QUERY)!=wanted)SDL_ShowCursor(wanted);
             g_ownCursorDrawn=false;
             ++g_blurFrameCounter;
@@ -20116,7 +22703,7 @@ int main(int argc, char** argv) {
             if(g_micTrigger && g_micDevice){
                 const uint32_t now=SDL_GetTicks();
                 for(Window* ww:g_windows)for(Layer* lp:ww->layers){
-                    if(!lp->micEnabled || lp->isShader)continue;
+                    if(lp->explicitlyHidden || !lp->micEnabled || lp->isShader || (lp->pausedByAll&&tl_playable(*lp)))continue;
                     const float th=lp->micThreshold>=0.f ? lp->micThreshold : g_micThreshold;
                     if(g_micEnvelope<th*.65f)lp->micAbove=false;
                     if(g_micEnvelope>=th && !lp->micAbove &&
@@ -20125,12 +22712,12 @@ int main(int argc, char** argv) {
                         fprintf(stderr,"[MIC] %s Pegel %.3f >= %.3f\n",
                                 lp->source.c_str(),g_micEnvelope,th);
                         if(lp->micSwitchMode)layer_mic_switch_event(*lp);
-                        else if(!lp->fileTriggerActive){
+                        else if(!layer_trigger_busy(*lp)){
                             // Ein neuer Pegelimpuls darf einen laufenden DATEI-Clip
                             // nicht dauernd von vorn starten. Erst nach dessen
                             // Ende ist der naechste Impuls wieder startberechtigt.
-                            layer_trigger_play(*lp);
-                            layer_restart_segment(*lp);
+                            if(tl_playable(*lp))layer_accept_file_trigger(*lp);
+                            else{layer_trigger_play(*lp);layer_restart_segment(*lp);}
                         }
                     }
                 }
@@ -20138,30 +22725,47 @@ int main(int argc, char** argv) {
         }
         // ESP-NOW Trigger verarbeiten (nur im Praesentations-/Geheimmodus)
         {
-            std::lock_guard<std::mutex> lk(g_espMtx);
-            for(int id:g_fftEvents)g_espTriggerQueue.push_back({id,0});
+            std::vector<EspTrig> pending;
+            {std::lock_guard<std::mutex> lk(g_espMtx);pending.swap(g_espTriggerQueue);}
+            for(const auto& e:g_fftEvents){if(e.local)pending.push_back({e.id,0,e.origin});if(e.radio)esp_send_id(e.id,e.target);}
             g_fftEvents.clear();
-            for (const EspTrig& trig : g_espTriggerQueue) {
+            for (const EspTrig& trig : pending) {
+                const int strength=trig.strength<0?trig.val1:trig.strength;
                 // Konfigurierte Module abonnieren ESP-IDs automatisch,
                 // einmal je tatsaechlicher Modul-Instanz/Share-Gruppe.
                 std::vector<ShaderModule*> routed;
-                for (auto& group : g_shaderModules) {
+                if(trig.routed)for (auto& group : g_shaderModules) {
                     for (auto& entry : group.second) {
                         auto mod = entry.second.lock();
-                        if (mod && shader_module_event(*mod, trig.id, trig.val1))
+                        if (mod && shader_module_event(*mod, trig.id, strength))
                             routed.push_back(mod.get());
                     }
                 }
-                if(routed.empty())fprintf(stderr,"[ESP-Routing] ID %d empfangen; keine passende Modul-Event-Route gefunden (evtl. nur Video-Layer).\n",trig.id);
+                if(!routed.empty() && strength>0){
+                    for(Window* w:g_windows)for(Layer* lp:w->layers)
+                        if(lp->sourceGroup!=trig.origin && lp->shaderModule &&
+                           std::find(routed.begin(),routed.end(),lp->shaderModule.get())!=routed.end())
+                            tl_live_restart(*lp,SDL_GetTicks());
+                }
+                if(trig.routed && routed.empty())fprintf(stderr,"[ESP-Routing] ID %d empfangen; keine passende Modul-Event-Route gefunden (evtl. nur Video-Layer).\n",trig.id);
                 // val1 (0-255) -> Fade-In-Dauer: hoch = schnell, niedrig = langsam
                 double fadeDur = -1.0;
                 if (trig.val1 > 0) {
                     double t = trig.val1 / 255.0;        // 0..1
                     fadeDur = 0.05 + (1.0 - t) * 3.0;    // 255 -> 0.05s, 1 -> ~3s
                 }
+                // Snapshot before dispatch: all copies of a newly triggered source
+                // can start together, but a later packet cannot restart its decoder.
+                std::set<GstElement*> busyVideos;
+                for(Window* w:g_windows)for(Layer* lp:w->layers)
+                    if(tl_playable(*lp) && layer_trigger_busy(*lp))busyVideos.insert(lp->pipeline);
                 for (Window* w : g_windows) {
                     for (Layer* lp : w->layers) {
-                        if ((lp->espMask & (1u << trig.id)) == 0) continue;
+                        if(lp->explicitlyHidden || (lp->pausedByAll&&tl_playable(*lp)))continue;
+                        if ((lp->espMask & (1u << trig.id)) == 0 || (trig.origin && lp->sourceGroup==trig.origin)) continue;
+                        const bool fileVideo=tl_playable(*lp);
+                        if(!fileVideo && !trig.routed)continue;
+                        if(fileVideo && busyVideos.count(lp->pipeline))continue;
                         if (lp->isShader) {
                             // Konfigurierte Module haben das Ereignis bereits
                             // uebernommen; Legacy-Layer behalten altes Verhalten.
@@ -20170,41 +22774,41 @@ int main(int argc, char** argv) {
                                 ShaderModule& m = *lp->shaderModule;
                                 m.trigger[0] = 0.5f;  // bisher Mitte, Positionsrouting folgt
                                 m.trigger[1] = 0.5f;
-                                m.trigger[2] = trig.val1 / 255.0f;
+                                m.trigger[2] = strength / 255.0f;
                                 m.trigger[3] = (float)trig.id;
                                 fprintf(stderr, "[ESP->Modul] ID %d val1=%d -> '%s'\n",
                                         trig.id, trig.val1, m.source.c_str());
                             }
                             lp->visible = true;
+                            tl_live_restart(*lp,SDL_GetTicks());
                         } else {
                             // Einheitlich fuer Foto, Live-Kamera und Video.
-                            layer_trigger_play(*lp,fadeDur);
-                            layer_restart_segment(*lp);
+                            if(fileVideo)layer_accept_file_trigger(*lp);
+                            else{layer_trigger_play(*lp,fadeDur);layer_restart_segment(*lp);}
                             fprintf(stderr, "[ESP] ID %d (val1=%d, fade=%.2fs) -> '%s'\n",
-                                    trig.id, trig.val1, fadeDur, lp->source.c_str());
+                                    trig.id, trig.val1, fileVideo?lp->fadeIn:fadeDur, lp->source.c_str());
                         }
                     }
                 }
             }
-            g_espTriggerQueue.clear();
         }
 
         // Sanftes Frame-Pacing: ohne VSync wuerde das Rendern sonst bei
         // schneller GPU ungebremst CPU/GPU beanspruchen. SDL_Delay gibt
         // anderen Threads Zeit; bei langsamen Frames wird NICHT zusaetzlich
         // gebremst. `--max-fps 0` deaktiviert das Limit.
-        if(g_hostFpsCap>0 && !g_enableVsync) {
+        if(g_hostFpsCap>0) {
             const double elapsedMs=1000.0*(SDL_GetPerformanceCounter()-loopStart)
                                   /double(SDL_GetPerformanceFrequency());
             const double sleepMs=1000.0/g_hostFpsCap-elapsedMs;
-            if(sleepMs>=2.0)SDL_Delay((Uint32)(sleepMs-1.0));
+            if(sleepMs>0.0)SDL_Delay((Uint32)std::ceil(sleepMs));
         }
 
         // Periodisches Auto-Save (alle 2 Sekunden), nur wenn Fenster da sind.
         // Deckt auch Ctrl+C/SIGKILL ab: der zuletzt geschriebene Snapshot
         // ist maximal 2s alt.
         uint32_t nowT = SDL_GetTicks();
-        if (nowT - g_lastSaveTick > 2000) {
+        if (!pm_project_dialog_busy() && nowT - g_lastSaveTick > 2000) {
             for(auto& group:g_shaderModules)for(auto& entry:group.second)
                 if(auto m=entry.second.lock())save_module_paint_mask(*m);
             save_state(g_statePath, true);  // quiet
@@ -20217,9 +22821,11 @@ int main(int argc, char** argv) {
         int status=0;while(waitpid(g_mediaJob.pid,&status,0)<0 && errno==EINTR){}
         g_mediaJob.pid=-1;pm_media_resume_decoders();
     }
+    pm_project_stop_dialog();
     pm_preview_cancel();
     // No remote commands may modify layers once teardown starts.
     g_remote.stop();
+    g_replacement={}; // release any staged decoder before gst_deinit
     // Kamera vor dem Abbau der GPU-Module und vor gst_deinit stoppen.
     camera_stop();
     // Capturing und ESP-NOW sauber beenden.
