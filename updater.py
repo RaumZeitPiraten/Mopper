@@ -20,7 +20,7 @@ import urllib.request
 
 VERSION_FORMAT = re.compile(r'^\d+\.\d+\.\d+$')
 ARCHIVE_NAME = re.compile(r'^mapper-\d+\.\d+\.\d+-(?:full|lite|universal)-sources\.tar\.gz$')
-BINARY_NAME = re.compile(r'^mapper-\d+\.\d+\.\d+-universal-linux-(?:x86_64|aarch64)-binary\.tar\.gz
+HOST = 'mapper.ellerich.eu'
 BASE = 'https://' + HOST + '/updates/'
 GITHUB_BASE = 'https://github.com/RaumZeitPiraten/Mopper-Releases/releases/download/'
 GITHUB_ASSET_HOSTS = frozenset(('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'))
