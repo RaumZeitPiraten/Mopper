@@ -55,6 +55,22 @@ jobs:
           node tests/test_remote_timeline_client.js
           g++ -std=c++17 -I. tests/test_system_power.cpp -o /tmp/mopper-power-test
           /tmp/mopper-power-test
+      - name: Prepare macOS development app
+        if: runner.os == 'macOS'
+        run: |
+          bash scripts/package-macos.sh
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent MOPPER.app "dist/MOPPER-$(cat VERSION)-${{ matrix.target }}-development.zip"
+          otool -L MOPPER.app/Contents/Resources/pimapper-modular > dist/macos-runtime-dependencies.txt
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: mopper-${{ matrix.target }}-app
+          path: |
+            dist/*-development.zip
+            dist/macos-runtime-dependencies.txt
+          if-no-files-found: error
+          retention-days: 7
       - name: Prepare Linux runtime package
         if: runner.os == 'Linux'
         run: python3 tools/package_linux.py dist

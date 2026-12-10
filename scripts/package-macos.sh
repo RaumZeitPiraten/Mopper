@@ -32,8 +32,10 @@ trap 'rm -rf "$stage"' EXIT
 bundle="$stage/MOPPER.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 cp pimapper-modular ./*.py VERSION mapper-icon.png trusted_pubkey.pem "$bundle/Contents/Resources/"
-cp -R fonts modules remote "$bundle/Contents/Resources/"
-if [[ "$arch" == x86_64 ]]; then
+cp -R fonts remote "$bundle/Contents/Resources/"
+mkdir -p "$bundle/Contents/Resources/modules"
+cp -R modules/MapperDemo "$bundle/Contents/Resources/modules/"
+if [[ "$arch" == x86_64 && "${MOPPER_MAC_DEPS_PREFIX:-/opt/local}" == /opt/local ]]; then
   mkdir -p "$bundle/Contents/Resources/bin"
   cat > "$bundle/Contents/Resources/bin/python3" <<'PYTHON'
 #!/bin/bash
@@ -46,7 +48,7 @@ cat > "$bundle/Contents/MacOS/MOPPER" <<'LAUNCHER'
 set -euo pipefail
 cd "$(dirname "$0")/../Resources"
 if [[ "$(uname -m)" == x86_64 ]]; then
-    export PATH="$PWD/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    export PATH="$PWD/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 else
     export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 fi
@@ -78,6 +80,6 @@ plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --sign - "$bundle/Contents/Resources/pimapper-modular"
 codesign --force --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
-"$bundle/Contents/Resources/pimapper-modular" --help
+"$bundle/Contents/MacOS/MOPPER" --help
 mv "$bundle" "$app"
 printf 'MOPPER.app wurde erstellt. Öffne sie im Finder.\n'
