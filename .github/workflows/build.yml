@@ -24,6 +24,11 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Update preflight (Python)
+        run: |
+          python3 -m py_compile updater.py tools/package_linux.py
+          python3 tests/test_update_transport.py
+          python3 tests/test_update_binary.py
       - name: Confirm native architecture
         run: test "$(uname -m)" = '${{ matrix.arch }}'
       - name: Linux dependencies
@@ -44,8 +49,6 @@ jobs:
       - name: Regression tests (Linux)
         if: runner.os == 'Linux'
         run: |
-          python3 tests/test_update_transport.py
-          python3 tests/test_update_binary.py
           python3 tests/test_timeline_wait_session.py
           python3 tests/test_video_id_only.py
           python3 tests/test_video_pause_routing.py

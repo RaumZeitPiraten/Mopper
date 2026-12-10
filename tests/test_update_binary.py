@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 import importlib.util, tempfile, unittest
 from pathlib import Path
-from unittest.mock import patch, SimpleNamespace
+from unittest.mock import patch
+from types import SimpleNamespace
 spec=importlib.util.spec_from_file_location('updater',Path(__file__).resolve().parents[1]/'updater.py')
 u=importlib.util.module_from_spec(spec);spec.loader.exec_module(u)
 class BinaryTests(unittest.TestCase):
