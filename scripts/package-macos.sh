@@ -90,6 +90,15 @@ plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --sign - "$bundle/Contents/Resources/pimapper-modular"
 codesign --force --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
-"$bundle/Contents/MacOS/MOPPER" --help
+# Bound the smoke test: a graphical executable must never hang the CI job.
+echo 'Running bounded app smoke test'
+python3 - "$bundle/Contents/MacOS/MOPPER" <<'SMOKE'
+import subprocess, sys
+try:
+    result = subprocess.run([sys.argv[1], '--help'], timeout=30)
+except subprocess.TimeoutExpired:
+    raise SystemExit('MOPPER --help did not terminate within 30 seconds')
+raise SystemExit(result.returncode)
+SMOKE
 mv "$bundle" "$app"
 printf 'MOPPER.app wurde erstellt. Öffne sie im Finder.\n'

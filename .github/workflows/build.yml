@@ -38,8 +38,17 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libsdl2-dev libsdl2-image-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libglib2.0-dev libgl-dev
       - name: macOS dependencies (CI only)
         if: runner.os == 'macOS'
+        timeout-minutes: 20
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
-          brew install pkgconf sdl2 sdl2_image gstreamer glib zlib libffi
+          for formula in pkgconf sdl2 sdl2_image gstreamer glib zlib libffi; do
+            if ! brew list --versions "$formula" | grep -q .; then
+              brew install "$formula"
+            fi
+          done
           echo "PKG_CONFIG_PATH=$(brew --prefix zlib)/lib/pkgconfig:$(brew --prefix libffi)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           echo "MOPPER_MAC_DEPS_PREFIX=$(brew --prefix)" >> "$GITHUB_ENV"
       - name: Native build
@@ -73,6 +82,7 @@ jobs:
           retention-days: 7
       - name: Experimental bundled macOS media runtime
         if: runner.os == 'macOS'
+        timeout-minutes: 12
         run: |
           mv MOPPER.app MOPPER-development.app
           MOPPER_BUNDLE_MEDIA=1 bash scripts/package-macos.sh
