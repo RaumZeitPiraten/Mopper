@@ -1,94 +1,65 @@
-# MAPPER 1.3.24 Beta – Öffentliche Version
+# MOPPER
 
-MAPPER der RaumZeitPiraten. Dieses Paket enthaelt die Raspberry-Pi-4-LITE-Testversion.
+Projection mapping and interactive media software by RaumZeitPiraten.
 
-Hinweise zum aktuellen Videostart-Test: `PI4_VIDEO_TEST_1.3.25.md`.
+**Development status:** Linux Universal Beta 1.4.75. The cross-platform integration branch is preparing macOS support based on the separate 1.4.27 port. A unified 1.5.0 release has not yet been built or validated.
 
-Installation: `bash install.sh`; danach Updates über SYSTEM → UPDATE.
+## Features
 
-**Öffentlich:** nur Demo-Quellen und die allgemeinen Mapping-Funktionen. Kein Physarum-Code.
+- Multi-projector mapping, warping, soft edges and media layers.
+- Video, images, cameras and shader sources; timeline, fades and effects.
+- SIMPLE and ADVANCED pizza menus; EDIT and RUN modes.
+- Local browser remote with WebSocket control, live output previews and multi-instance hub.
+- Audio and ESP-NOW triggers, timeline markers, start delays and loop pauses.
+- Media proxy conversion for lower-powered systems.
+- Extensible plugin interface; optional plugins are distributed separately.
 
-**Private Plugin-Version:** signiertes Offline-Paket separat beziehen und mit
-SYSTEM → PLUGIN → INSTALLIEREN einspielen. Danach QUELLE → PLUGIN für Presets.
-Erneutes Importieren eines neueren signierten Pakets ist ein Plugin-Update.
-Der Plugin-Pfad liegt außerhalb der MAPPER-Release-Ordner unter
-`~/.local/share/mapper/private-plugins/`; MAPPER-Updates löschen ihn nicht.
+## Platform status
 
-**Sessions:** bleiben wie in 1.3.9 erhalten. Vor dem ersten Umstieg auf die
-öffentliche Version das private Plugin einspielen oder Sessions sichern.
-Wenn eine Session ohne Physarum-Plugin geladen wird, blockiert MAPPER das
-Speichern, damit die fehlende Ebene nicht dauerhaft verloren geht.
+| Platform | Status |
+| --- | --- |
+| Linux x86-64 | Current development baseline |
+| Raspberry Pi ARM64 | Current development baseline |
+| macOS Intel | Port exists on `port/macos`; integration in progress |
+| macOS Apple Silicon | Port exists on `port/macos`; integration in progress |
+| Windows | Future work |
 
-Die private ZIP niemals auf dem öffentlichen Webserver hochladen.
-Vor dem öffentlichen Start unbedingt ALTE FULL-Downloads und ältere FULL-Quellcodeupdates
-mit Physarum aus dem Webspace entfernen.
+Native builds and hardware tests are required before declaring the unified release stable.
 
+## Linux installation
 
-### FX → BLUR (1.3.12)
+On supported Ubuntu/Debian-based systems, from a clean release archive:
 
-- STAERKE: 0=aus, 1=starker Weichzeichner.
-- START: Sekunden von UNSCHARF zu SCHARF nach Videobeginn. 0=kein Start-Effekt.
-- ENDE: Sekunden von SCHARF zu UNSCHARF vor Videoende. 0=kein End-Effekt.
-- Bei START=ENDE=0 bleibt die eingestellte Staerke konstant aktiv.
-- Zeitlicher Verlauf bei Video und getriggerten Fotos/Kameras mit Anzeigedauer.
-- Bei Dauer-Livekamera ohne zeitliche Begrenzung konstanter Blur.
-- 13-Textur-Taps nur wenn effektiver Blur > 0. Die Wirkung liegt auf jeder Ebene einzeln.
-- Globaler Postprocess-Blur fuer alle Ebenen ist derzeit nicht implementiert.
+```bash
+bash install.sh
+```
 
-### FX > BLUR (v1.3.12) – weichere Darstellung
+The installer checks dependencies and compiles locally. For development builds:
 
-- 13 gewichtete GPU-Abtastungen in drei konzentrischen Bereichen (statt 9).
-- Weicher, gaussian-aehnlicher Unschärfeverlauf ohne separaten Renderpass.
-- START / ENDE nutzen weiches Ease-In/Ease-Out ohne harte Geschwindigkeitsspruenge.
-- Die vorhandenen Slider und Session-Daten bleiben unveraendert.
-- Bei STAERKE=0 keine zusaetzlichen Texturabtastungen.
-- Aktiver Blur kostet mehr GPU-Zeit als zuvor (13 statt 9 Abtastungen).
+```bash
+bash build.sh --universal
+```
 
-### FX → LUMA (1.3.13)
+The current build script uses C++17, SDL2, SDL2_image, GStreamer, OpenGL and GLib/GIO. See the script for dependency details. The existing installation uses the internal `mapper` data paths for compatibility. Linux updates remain signed and available through SYSTEM → UPDATE.
 
-- AUS: Luma Key deaktiviert (Voreinstellung; bisherige Sessions bleiben unveraendert).
-- SCHWARZ: Dunkle Bildanteile werden transparent; helle bleiben sichtbar.
-- WEISS: Helle Bildanteile werden transparent; dunkle bleiben sichtbar.
-- REGLER → SCHWELLE: Helligkeitsgrenze (0..1, Standard 0.20).
-- REGLER → WEICHHEIT: Uebergangszone (0..0.5, Standard 0.06).
-- Der Key wirkt pro Ebene, kombiniert mit der vorhandenen Alpha-, Fade- und Maskenlogik.
-- BLEND NORMAL ist empfohlen. Im LUMA-Modus werden MULTIPLY/SCREEN fuer korrekte
-  Transparenz beim Rendern automatisch als NORMAL gezeichnet. ADD bleibt ADD.
-- Keine zusaetzlichen Texturabtastungen und kein separater Renderpass.
-- Mit Fade, Video, Kamera, Bild und Code-Shader als Quellen nutzbar.
+## Remote control
 
-### FX > LUMA: Doppelring (v1.3.14)
+Enable REMOTE, open the QR code and connect a browser on the same local network. The hub discovers other instances; pair each separately. Use the IP address if local hostname resolution fails. Remote access is intended for trusted local networks.
 
-- FX > LUMA > SCHWARZ / WEISS aktiviert Key und oeffnet DIREKT zwei Regler.
-- Aeusserer Ring: SCHWELLE (0..1); innerer Ring: WEICHHEIT (0..0.5).
-- Zentrum: Zurueck zum Luma-Menue. Rechte Maustaste: Menue schliessen.
-- FX > LUMA > PEGEL: aeusserer Ring WEISSPUNKT, innerer Ring SCHWARZPUNKT.
-  Beispiel grauer Hintergrund: Schwarzpunkt etwas ueber den Hintergrundwert ziehen.
-- Weisspunkt muss min. 0.02 ueber Schwarzpunkt liegen.
-- Die Pegel veraendern ausschliesslich die Luma-Matte, NICHT den Original-Farbwert.
-- GLSL berechnet das im bestehenden Pass ohne weitere Texturzugriffe.
-- Sessionformat weiterhin lesbar fuer 1.3.13 (alte Key-Werte werden uebernommen).
+## Development
 
-### Aktive Pie-Menue-Eintraege (v1.3.14)
+- `main`: Linux baseline.
+- `archive/linux-1.4.27`: original shared baseline.
+- `port/macos`: macOS port.
+- `integration/cross-platform`: integration work.
 
-- Blaue Segmente zeigen die wirklich aktiven Einstellungen der gewaehlten Ebene.
-- FX wird blau, sobald ein sichtbarer FX-Effekt aktiv ist; z.B. LUMA, BLUR oder INVERT.
-- LUMA zeigt SCHWARZ/WEISS/AUS; BLEND zeigt die ausgewaehlte Mischmethode.
-- TRIGGER zeigt MIC oder ESP; PLAY/LAYER zeigen aktive Schalter/Zeiteinstellungen.
-- Tuerkis bleibt ausschliesslich die momentane Mausauswahl.
-- Die Anzeige nutzt die vorhandenen Layerwerte und benoetigt kein GPU-Rendering.
+Read [AGENTS.md](AGENTS.md) before changing code. Use feature branches and review changes across platforms. Tests are in `tests/`; full native builds and real GPU/projector tests are still necessary.
 
-### Editor Uebersicht (v1.3.15)
+## Documentation
 
-- Nur die ausgewaehlte Ebene hat die bekannten Eckpunkte, Maskengriff und Vollformat-Knopf.
-- Nicht ausgewaehlte Ebenen: sehr duenne, schwach sichtbare Rahmen ohne Klickfallen an unsichtbaren Griffen.
-- Zum Bearbeiten einer anderen Ebene in deren Bildflaeche klicken.
-- Den M-Griff wie bisher in das Bild ziehen (Rand/Rundung). Beim LOSLASSEN
-  oeffnet sich sofort der zweifache Pie-Regler: AUSSEN = RAND, INNEN = WEICHE.
-  Die Randweichheit ist dadurch ohne Shift einstellbar. Mit Rechtsklick schliessen.
-- TRIGGER > MIC aktiviert das Mikrofon und fuehrt DIREKT zum Schwellwert.
-  Der cyanfarbene Live-Pegelring beginnt mit dem Schwellwert-Ring an derselben
-  Position (ca. 7 Uhr) und verwendet denselben Wertebereich von 0.01..0.30.
-- PLAY > FADE IN/OUT: jetzt ebenfalls zwei konzentrische Ringe (aussen IN, innen OUT).
-- Keine neuen Shader-/GPU-Berechnungen. Die neuen Maskenwerte sind die schon
-  vorhandenen Session-Felder, somit bleibt das Sessionformat kompatibel.
+- [Changelog](CHANGELOG.md)
+- [Historical release notes](docs/history/README.md)
+- [Mesh protocol draft](ParaSights_meshMOPPER_Protokollentwurf_v0.1.md)
+- [Plugin controls](PLUGIN_CONTROLS.md)
+
+Private plugins, sessions, credentials and private signing keys must not be committed or included in public releases. The bundled public verification key is not secret. The main application's distribution license still needs to be agreed before public release; third-party license files remain applicable.
