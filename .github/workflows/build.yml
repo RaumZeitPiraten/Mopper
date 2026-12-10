@@ -34,7 +34,8 @@ jobs:
       - name: macOS dependencies (CI only)
         if: runner.os == 'macOS'
         run: |
-          brew install pkgconf sdl2 sdl2_image gstreamer glib
+          brew install pkgconf sdl2 sdl2_image gstreamer glib zlib libffi
+          echo "PKG_CONFIG_PATH=$(brew --prefix zlib)/lib/pkgconfig:$(brew --prefix libffi)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           echo "MOPPER_MAC_DEPS_PREFIX=$(brew --prefix)" >> "$GITHUB_ENV"
       - name: Native build
         run: bash build.sh --universal
