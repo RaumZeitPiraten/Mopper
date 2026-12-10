@@ -1,4 +1,5 @@
 #pragma once
+#include "pm_executable_path.h"
 // MAPPER UI-Schrift: kantengeglaettete TrueType-Schrift fuer Werkzeugfenster,
 // Pie-Menue und Panels. Rein lokal: stb_truetype.h (Public Domain) liegt im
 // Quellordner, die Schriftdatei unter fonts/. Keine neue Systembibliothek.
@@ -91,7 +92,7 @@ inline void init() {
     std::vector<std::filesystem::path> candidates;
     if (wish && *wish) candidates.emplace_back(wish);
     std::error_code ec;
-    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    const auto exe = pm_executable_path(ec);
     if (!ec) candidates.push_back(exe.parent_path() / "fonts" / "IBMPlexSansCondensed-Medium.ttf");
     candidates.emplace_back("fonts/IBMPlexSansCondensed-Medium.ttf");
     // Systemschriften nur als Rueckfall, falls der fonts/-Ordner fehlt.

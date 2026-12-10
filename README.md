@@ -2,7 +2,7 @@
 
 Projection mapping and interactive media software by RaumZeitPiraten.
 
-**Development status:** Linux Universal Beta 1.4.75. The cross-platform integration branch is preparing macOS support based on the separate 1.4.27 port. A unified 1.5.0 release has not yet been built or validated.
+**Development status:** Linux Universal Beta 1.4.75. The cross-platform integration branch combines the Linux baseline with macOS support from the separate 1.4.27 port; native build validation is pending. A unified 1.5.0 release has not yet been built or validated.
 
 ## Features
 
@@ -41,6 +41,10 @@ bash build.sh --universal
 ```
 
 The current build script uses C++17, SDL2, SDL2_image, GStreamer, OpenGL and GLib/GIO. See the script for dependency details. The existing installation uses the internal `mapper` data paths for compatibility. Linux updates remain signed and available through SYSTEM → UPDATE.
+
+## macOS (integration preview)
+
+See [build instructions](docs/BUILD.md) and [integration status](docs/INTEGRATION.md). The CI workflow builds four native architectures, but its binaries are not standalone distribution packages.
 
 ## Remote control
 

@@ -3,7 +3,7 @@
 ## Unreleased — cross-platform integration
 
 - Repository documentation and historical release notes reorganized. No runtime changes in this cleanup.
-- macOS integration and automated cross-platform builds are planned, not yet validated.
+- macOS source port merged; four-platform native build workflow added. Build and hardware validation remain pending.
 
 ## 1.4.75 — Linux Universal Beta
 

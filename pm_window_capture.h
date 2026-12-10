@@ -18,7 +18,7 @@
 
 namespace pm_window {
 static inline bool is_source(const std::string& path) {
-    return path.rfind("window:portal:",0)==0 || path.rfind("window:x11:",0)==0;
+    return path.rfind("window:mac:",0)==0 || path.rfind("window:portal:",0)==0 || path.rfind("window:x11:",0)==0;
 }
 static inline std::string hex_encode(const std::string& s) {
     static const char digits[]="0123456789abcdef";
