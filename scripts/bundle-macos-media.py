@@ -71,6 +71,14 @@ def main():
                 if not resolved.is_relative_to(prefix): raise RuntimeError('Unexpected external dependency: '+str(resolved))
                 return resolved
         raise RuntimeError('Unresolved dependency: '+dep+' in '+str(source))
+    # sdl2-compat uses dlopen, so SDL3 is invisible to otool -L.
+    sdl3=Path(run('brew','--prefix','sdl3').strip())/'lib/libSDL3.dylib'
+    if not sdl3.is_file():
+        raise RuntimeError('SDL3 runtime required by Homebrew sdl2-compat is missing')
+    target=lib/'libSDL3.dylib'
+    originals[target.name]=sdl3.resolve()
+    shutil.copy2(sdl3,target)
+    queue.append((sdl3.resolve(),target))
     processed=[]
     while queue:
         source,dest=queue.pop(0)
