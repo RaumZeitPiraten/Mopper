@@ -42,6 +42,11 @@ def main():
     originals={}
     # Include the installed GStreamer plugin set and the helper processes.
     for source in sorted((gst/'lib/gstreamer-1.0').glob('*.dylib')):
+        if not source.is_file():
+            if source.is_symlink():
+                print(f'Skipping dangling plugin link: {source}', flush=True)
+                continue
+            raise RuntimeError(f'Invalid plugin file: {source}')
         dest=plugins/source.name
         shutil.copy2(source,dest);queue.append((source.resolve(),dest))
     if not any(plugins.iterdir()): raise RuntimeError('No GStreamer plugins found')
