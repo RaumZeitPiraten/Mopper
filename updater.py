@@ -22,6 +22,8 @@ VERSION_FORMAT = re.compile(r'^\d+\.\d+\.\d+$')
 ARCHIVE_NAME = re.compile(r'^mapper-\d+\.\d+\.\d+-(?:full|lite|universal)-sources\.tar\.gz$')
 HOST = 'mapper.ellerich.eu'
 BASE = 'https://' + HOST + '/updates/'
+GITHUB_BASE = 'https://github.com/RaumZeitPiraten/Mopper-Releases/releases/download/'
+GITHUB_ASSET_HOSTS = frozenset(('github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com'))
 TIMEOUT = 12
 MAX_MANIFEST = 32768
 MAX_ARCHIVE = 40 * 1024 * 1024
@@ -37,16 +39,32 @@ def inform(message, kind='info'):
     return kind != 'question'
 
 
+def update_base(channel):
+    # Existing installations stay on the old server until migration is explicitly enabled.
+    source = os.environ.get('MOPPER_UPDATE_SOURCE', 'legacy')
+    if source == 'legacy':
+        return BASE + channel + '/'
+    if source == 'github':
+        return GITHUB_BASE + channel + '/'
+    raise ValueError('Unbekannte Update-Quelle')
+
+
 def trusted_download(url, limit):
     # Do not accept redirects to arbitrary domains, insecure URLs or server-controlled URLs.
     from urllib.parse import urlsplit
     urlparts = urlsplit(url)
-    if urlparts.scheme != 'https' or urlparts.hostname != HOST or urlparts.port not in (None, 443):
+    github = url.startswith(GITHUB_BASE)
+    allowed = GITHUB_ASSET_HOSTS if github else frozenset((HOST,))
+    if (urlparts.scheme != 'https' or urlparts.hostname not in allowed
+            or urlparts.port not in (None, 443) or urlparts.username or urlparts.password
+            or (not github and urlparts.hostname != HOST)):
         raise ValueError('Unerwarteter Update-Server')
     class Redirects(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             parsed = urlsplit(newurl)
-            if parsed.scheme != 'https' or parsed.hostname != HOST or parsed.port not in (None,443):
+            if (parsed.scheme != 'https' or parsed.hostname not in allowed
+                    or parsed.port not in (None,443) or parsed.username or parsed.password
+                    or (parsed.hostname == 'github.com' and not newurl.startswith(GITHUB_BASE))):
                 raise ValueError('Unzulaessige Umleitung')
             return super().redirect_request(req, fp, code, msg, headers, newurl)
     opener = urllib.request.build_opener(Redirects(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
@@ -76,10 +94,12 @@ def current():
 def manifest_info(channel):
     if channel not in ('beta','stable'): raise ValueError('Unbekannter Kanal')
     old, installed,variant=current()
+    if os.uname().sysname != 'Linux':
+        raise RuntimeError('Automatische App-Updates unter macOS sind noch nicht freigegeben')
     platform = 'linux-'+({'x86_64':'x86_64','aarch64':'aarch64','arm64':'aarch64'}.get(os.uname().machine,''))
     if platform=='linux-': raise RuntimeError('Fuer diese Architektur ist kein Updatepaket vorhanden')
     fileid=platform+'-'+variant
-    url=BASE+channel+'/'+fileid+'.json'
+    url=update_base(channel)+fileid+'.json'
     contents=trusted_download(url,MAX_MANIFEST)
     signature=trusted_download(url+'.sig',4096)
     public_key=old/'trusted_pubkey.pem'
