@@ -26,7 +26,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Update preflight (Python)
         run: |
-          python3 -m py_compile updater.py tools/package_linux.py
+          python3 -m py_compile updater.py tools/package_linux.py scripts/bundle-macos-media.py
           python3 tests/test_update_transport.py
           python3 tests/test_update_binary.py
       - name: Confirm native architecture
@@ -69,6 +69,27 @@ jobs:
           path: |
             dist/*-development.zip
             dist/macos-runtime-dependencies.txt
+          if-no-files-found: error
+          retention-days: 7
+      - name: Experimental bundled macOS media runtime
+        if: runner.os == 'macOS'
+        run: |
+          mv MOPPER.app MOPPER-development.app
+          MOPPER_BUNDLE_MEDIA=1 bash scripts/package-macos.sh
+          R="$PWD/MOPPER.app/Contents/Resources/runtime"
+          export GST_PLUGIN_SYSTEM_PATH_1_0="$R/gstreamer-1.0"
+          export GST_PLUGIN_PATH_1_0=""
+          export GST_PLUGIN_SCANNER="$R/bin/gst-plugin-scanner"
+          export GST_REGISTRY="$RUNNER_TEMP/mopper-bundled-registry.bin"
+          for element in appsrc appsink avfvideosrc intervideosrc intervideosink; do
+            "$R/bin/gst-inspect-1.0" "$element" >/dev/null
+          done
+          ditto -c -k --sequesterRsrc --keepParent MOPPER.app "dist/MOPPER-$(cat VERSION)-${{ matrix.target }}-media-experimental.zip"
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'macOS'
+        with:
+          name: mopper-${{ matrix.target }}-media-experimental
+          path: dist/*-media-experimental.zip
           if-no-files-found: error
           retention-days: 7
       - name: Prepare Linux runtime package

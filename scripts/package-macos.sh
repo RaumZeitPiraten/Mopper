@@ -52,6 +52,13 @@ if [[ "$(uname -m)" == x86_64 ]]; then
 else
     export PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 fi
+if [[ -d "$PWD/runtime" ]]; then
+    export GST_PLUGIN_SYSTEM_PATH_1_0="$PWD/runtime/gstreamer-1.0"
+    export GST_PLUGIN_PATH_1_0=""
+    export GST_PLUGIN_SCANNER="$PWD/runtime/bin/gst-plugin-scanner"
+    export GST_REGISTRY="$HOME/Library/Caches/eu.ellerich.mopper/gstreamer-bundled-registry.bin"
+    mkdir -p "$(dirname "$GST_REGISTRY")"
+fi
 exec ./pimapper-modular "$@"
 LAUNCHER
 chmod +x "$bundle/Contents/MacOS/MOPPER"
@@ -76,6 +83,9 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 </dict></plist>
 PLIST
 
+if [[ "${MOPPER_BUNDLE_MEDIA:-0}" == 1 ]]; then
+    python3 scripts/bundle-macos-media.py "$bundle" "${MOPPER_MAC_DEPS_PREFIX:?Homebrew prefix required}"
+fi
 plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --sign - "$bundle/Contents/Resources/pimapper-modular"
 codesign --force --sign - "$bundle"
