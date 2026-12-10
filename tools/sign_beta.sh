@@ -11,8 +11,10 @@ archive="mapper-${version}-universal-sources.tar.gz"
 # Archive only public source tree; output outside tree required.
 case "$out/" in "$(pwd)/"*) echo "Output must be outside sources";exit 1;;esac
 # trusted_pubkey.pem is required for update verification; include only the pinned public key.
-# Recreate with explicit exclusions for unknown private files, while preserving the known public key.
-tar czf "$b/$archive" --exclude=.git --exclude=__pycache__ --exclude=pimapper-modular --exclude='*private*.pem' --exclude='*.key' --exclude='*.zip' .
+# Package the committed tree only; never include ignored or untracked local files.
+# Require a clean tracked working tree so manifests describe exactly the archived revision.
+git diff --quiet HEAD -- || { echo 'Commit tracked changes before signing' >&2; exit 1; }
+git archive --format=tar.gz --output="$b/$archive" HEAD
 python3 - "$version" "$b" "$archive" <<'PY'
 import json,hashlib,sys
 from pathlib import Path
