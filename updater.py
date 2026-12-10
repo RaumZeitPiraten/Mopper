@@ -41,7 +41,11 @@ def inform(message, kind='info'):
 
 def update_base(channel):
     # Existing installations stay on the old server until migration is explicitly enabled.
-    source = os.environ.get('MOPPER_UPDATE_SOURCE', 'legacy')
+    if channel not in ('beta', 'stable'):
+        raise ValueError('Unbekannter Kanal')
+    config = ROOT / 'update_source'
+    default = config.read_text().strip() if config.is_file() else 'legacy'
+    source = os.environ.get('MOPPER_UPDATE_SOURCE', default)
     if source == 'legacy':
         return BASE + channel + '/'
     if source == 'github':
@@ -183,6 +187,7 @@ def install(m,url):
         # Even the public key is not allowed to be replaced by remote content.
         if (stage/'trusted_pubkey.pem').read_bytes()!=(installed_dir/'trusted_pubkey.pem').read_bytes():
             raise RuntimeError('Schluesseltausch durch Update nicht erlaubt')
+        CACHE.mkdir(parents=True, exist_ok=True)
         with (CACHE/'update.log').open('w') as log:
             proc=subprocess.run(['bash','build.sh','--'+variant],cwd=stage,stdout=log,stderr=subprocess.STDOUT)
         if proc.returncode!=0 or not (stage/'pimapper-modular').is_file():

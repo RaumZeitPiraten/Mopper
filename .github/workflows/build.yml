@@ -44,6 +44,7 @@ jobs:
       - name: Regression tests (Linux)
         if: runner.os == 'Linux'
         run: |
+          python3 tests/test_update_transport.py
           python3 tests/test_timeline_wait_session.py
           python3 tests/test_video_id_only.py
           python3 tests/test_video_pause_routing.py
