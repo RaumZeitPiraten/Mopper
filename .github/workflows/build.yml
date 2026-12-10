@@ -45,12 +45,23 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 tests/test_update_transport.py
+          python3 tests/test_update_binary.py
           python3 tests/test_timeline_wait_session.py
           python3 tests/test_video_id_only.py
           python3 tests/test_video_pause_routing.py
           node tests/test_remote_timeline_client.js
           g++ -std=c++17 -I. tests/test_system_power.cpp -o /tmp/mopper-power-test
           /tmp/mopper-power-test
+      - name: Prepare Linux runtime package
+        if: runner.os == 'Linux'
+        run: python3 tools/package_linux.py dist
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: mopper-${{ matrix.target }}-runtime
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: mopper-${{ matrix.target }}-build
