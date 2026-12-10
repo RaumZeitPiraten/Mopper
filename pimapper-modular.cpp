@@ -65,7 +65,14 @@
 #include <fcntl.h>
 #include <termios.h>
 #include <sys/ioctl.h>
+#ifdef __linux__
 #include <linux/videodev2.h>
+#endif
+#include "pm_executable_path.h"
+#ifdef __APPLE__
+#include "pm_macos_capture.h"
+#include <crt_externs.h>
+#endif
 #include <ctime>
 #include <unistd.h>
 #include <dirent.h>
@@ -192,13 +199,30 @@ static bool load_gl_funcs() {
     L(GetProgramiv); L(GetProgramInfoLog); L(UseProgram); L(DeleteShader);
     L(DeleteProgram); L(GetUniformLocation); L(Uniform1i); L(Uniform1f);
     L(Uniform2f); L(Uniform4f); L(ActiveTexture);
+#ifdef __APPLE__
+    gl_GenFramebuffers=reinterpret_cast<FN_glGenFramebuffers>(SDL_GL_GetProcAddress("glGenFramebuffersEXT"));
+    if(!gl_GenFramebuffers){fprintf(stderr,"GL-Loader: glGenFramebuffersEXT fehlt\n");return false;}
+    gl_DeleteFramebuffers=reinterpret_cast<FN_glDeleteFramebuffers>(SDL_GL_GetProcAddress("glDeleteFramebuffersEXT"));
+    if(!gl_DeleteFramebuffers){fprintf(stderr,"GL-Loader: glDeleteFramebuffersEXT fehlt\n");return false;}
+    gl_BindFramebuffer=reinterpret_cast<FN_glBindFramebuffer>(SDL_GL_GetProcAddress("glBindFramebufferEXT"));
+    if(!gl_BindFramebuffer){fprintf(stderr,"GL-Loader: glBindFramebufferEXT fehlt\n");return false;}
+    gl_FramebufferTexture2D=reinterpret_cast<FN_glFramebufferTexture2D>(SDL_GL_GetProcAddress("glFramebufferTexture2DEXT"));
+    if(!gl_FramebufferTexture2D){fprintf(stderr,"GL-Loader: glFramebufferTexture2DEXT fehlt\n");return false;}
+    gl_CheckFramebufferStatus=reinterpret_cast<FN_glCheckFramebufferStatus>(SDL_GL_GetProcAddress("glCheckFramebufferStatusEXT"));
+    if(!gl_CheckFramebufferStatus){fprintf(stderr,"GL-Loader: glCheckFramebufferStatusEXT fehlt\n");return false;}
+#else
     L(GenFramebuffers); L(DeleteFramebuffers); L(BindFramebuffer);
     L(FramebufferTexture2D); L(CheckFramebufferStatus);
+#endif
     #undef L
     {
         const char* blurMode = std::getenv("MAPPER_BLUR");
         if (!(blurMode && !std::strcmp(blurMode, "classic")))
+#ifdef __APPLE__
+            gl_GenerateMipmapOpt=reinterpret_cast<FN_glGenerateMipmapOpt>(SDL_GL_GetProcAddress("glGenerateMipmapEXT"));
+#else
             gl_GenerateMipmapOpt = (FN_glGenerateMipmapOpt)SDL_GL_GetProcAddress("glGenerateMipmap");
+#endif
     }
     gl_funcs_loaded = true;
     return true;
@@ -800,6 +824,9 @@ struct SharedMediaSource {
     GstElement* appsink=nullptr;
     GstBus* bus=nullptr;
     std::shared_ptr<pm_window::PortalSession> portal;
+#ifdef __APPLE__
+    std::shared_ptr<void> windowCapture;
+#endif
     std::shared_ptr<void> cameraCapture;  // keep common V4L2 capture alive until last consumer leaves
     uint64_t polledHostFrame=~uint64_t(0); // do not query pipeline N times for N projectors
     double cachedPos=0,cachedDur=0;
@@ -814,6 +841,9 @@ struct SharedMediaSource {
     bool videoStartError=false;
     bool videoStartExhaustedLogged=false;
     ~SharedMediaSource() {
+#ifdef __APPLE__
+        windowCapture.reset();
+#endif
         if(pipeline) gst_element_set_state(pipeline,GST_STATE_NULL);
         if(bus) gst_object_unref(bus);
         if(appsink) gst_object_unref(appsink);
@@ -842,6 +872,7 @@ static std::string pm_camera_channel(const std::string& device){
 // 1.3.48: Negotiate only modes advertised by the actual V4L2 capture node.
 // This keeps MJPEG 30 on the original UVC camera and allows YUYV 24 on BisonCam.
 struct PMCameraMode { uint32_t fourcc=0; unsigned width=0,height=0,fpsN=0,fpsD=1; };
+#ifdef __linux__
 static PMCameraMode pm_probe_camera_mode(const std::string& device){
     PMCameraMode best; int bestScore=-100000;
     const int fd=open(device.c_str(),O_RDONLY|O_NONBLOCK|O_CLOEXEC);
@@ -876,6 +907,7 @@ static PMCameraMode pm_probe_camera_mode(const std::string& device){
     }
     close(fd);return best;
 }
+#endif
 static std::shared_ptr<PMCameraCapture> pm_acquire_camera(const std::string& device){
     auto& weak=g_sharedCameraCaptures[device];
     auto capture=weak.lock();
@@ -890,6 +922,10 @@ static std::shared_ptr<PMCameraCapture> pm_acquire_camera(const std::string& dev
     }
     gst_object_unref(source);gst_object_unref(sink);
     const std::string channel=pm_camera_channel(device);
+#ifdef __APPLE__
+    const std::string description="avfvideosrc device-index="+device.substr(10)+
+        " ! videoconvert ! video/x-raw,format=I420 ! intervideosink channel="+channel+" sync=false";
+#else
     const auto mode=pm_probe_camera_mode(device);
     if(!mode.fourcc){
         fprintf(stderr,"[Kamera-Teilung] Kein kompatibler MJPEG/YUYV-Capturemodus: %s\n",device.c_str());
@@ -905,6 +941,7 @@ static std::shared_ptr<PMCameraCapture> pm_acquire_camera(const std::string& dev
         "! intervideosink channel="+channel+" sync=false";
     fprintf(stderr,"[Kamera-Teilung] %s: %s %ux%u %.1f FPS\n",device.c_str(),
             jpeg?"MJPEG":"YUYV",mode.width,mode.height,double(mode.fpsN)/mode.fpsD);
+#endif
     GError* err=nullptr;
     capture=std::make_shared<PMCameraCapture>();
     capture->pipeline=gst_parse_launch(description.c_str(),&err);
@@ -1796,6 +1833,17 @@ static std::vector<EspTrig> g_espTriggerQueue; // empfangene Trigger, im Main-Lo
 
 static std::string find_serial_port() {
     if(!g_serialPort.empty()) return g_serialPort;
+#ifdef __APPLE__
+    std::error_code error;
+    std::vector<std::string> candidates;
+    for(const auto& entry:std::filesystem::directory_iterator("/dev",error)){
+        const auto name=entry.path().filename().string();
+        if(name.rfind("cu.usb",0)==0 || name.rfind("cu.SLAB_USB",0)==0 ||
+           name.rfind("cu.wchusb",0)==0)
+            candidates.push_back(entry.path().string());
+    }
+    if(!candidates.empty())return *std::min_element(candidates.begin(),candidates.end());
+#else
     // Suche /dev/ttyUSB* oder /dev/ttyACM*
     const char* prefixes[] = { "/dev/ttyUSB", "/dev/ttyACM" };
     for (const char* pre : prefixes) {
@@ -1804,6 +1852,7 @@ static std::string find_serial_port() {
             if (access(path.c_str(), F_OK) == 0) return path;
         }
     }
+#endif
     return "";
 }
 
@@ -2295,6 +2344,14 @@ static bool camera_start() {
     if(!g_camera.enabled || g_camera.pipeline)return g_camera.pipeline!=nullptr;
     g_camera.lastAttempt=SDL_GetTicks();
     const bool test=g_camera.device=="test";
+#ifdef __APPLE__
+    const auto& device=g_camera.device;
+    if(!test && (device.rfind("/dev/video",0)!=0 || device.size()<=10 ||
+                 !std::all_of(device.begin()+10,device.end(),[](char c){return c>='0'&&c<='9';})))
+        return false;
+    const std::string src=test ? "videotestsrc is-live=true pattern=ball" :
+                                 "avfvideosrc device-index="+device.substr(10);
+#else
     if(!test)for(char c:g_camera.device) {
         if(!std::isalnum((unsigned char)c) && c!='/' && c!='_' && c!='-' && c!='.'){
             fprintf(stderr,"[Kamera] Ungueltiger Geraetepfad: %s\n",g_camera.device.c_str());return false;
@@ -2302,6 +2359,7 @@ static bool camera_start() {
     }
     std::string src=test ? "videotestsrc is-live=true pattern=ball" :
                            "v4l2src device="+g_camera.device;
+#endif
     // Keep processing at just 320x200 / 10fps, independently of simulation size.
     // This deliberately uses a simple, available CPU conversion, not GPU readback.
     std::string desc=src+" ! videoconvert ! videoscale ! videorate "
@@ -2934,6 +2992,9 @@ static void accept_image_import(){
     close_image_import();
 }
 static std::string choose_image_file(){
+#ifdef __APPLE__
+    return pm_macos::choose_file(0);
+#endif
     // No user-supplied data is interpolated into the command.
     const char* dialogs[]={"zenity --file-selection --title='MOPPER: Landkarte/Bild importieren' --file-filter='Bilder | *.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp' 2>/dev/null",
                           "kdialog --getopenfilename . 'Bilder (*.png *.jpg *.jpeg *.bmp *.tif *.tiff *.webp)' 2>/dev/null"};
@@ -3907,6 +3968,12 @@ static bool layer_init(Layer& l, const std::string& filepath) {
         auto prev=g_mediaSources.find(filepath);
         if(prev!=g_mediaSources.end() && !prev->second.expired()) {
             // A clone or another projector uses the same capture session.
+#ifdef __APPLE__
+        } else if(filepath.rfind("window:mac:",0)==0) {
+            desc="appsrc name=pm_window_source is-live=true format=time do-timestamp=true "
+                 "max-buffers=2 leaky-type=downstream ! videoconvert ! video/x-raw,format=I420 ! "
+                 "appsink name=sink sync=false max-buffers=1 drop=true";
+#endif
         } else if(filepath.rfind("window:portal:",0)==0) {
             const std::string tokenPrefix="window:portal:token:";
             std::string restore;
@@ -4114,6 +4181,19 @@ static bool layer_init(Layer& l, const std::string& filepath) {
         g_signal_connect(media->appsink,"new-preroll",G_CALLBACK(on_shared_preroll),media.get());
         media->bus=gst_element_get_bus(media->pipeline);
         media->videoStartTick=SDL_GetTicks();
+#ifdef __APPLE__
+        if(filepath.rfind("window:mac:",0)==0){
+            const std::string id=filepath.substr(11);
+            if(id.empty() || id.size()>10 ||
+               !std::all_of(id.begin(),id.end(),[](char c){return c>='0'&&c<='9';}))return false;
+            const auto number=std::stoull(id);
+            if(number>UINT32_MAX)return false;
+            GstElement* source=gst_bin_get_by_name(GST_BIN(media->pipeline),"pm_window_source");
+            media->windowCapture=pm_macos::capture_window(static_cast<uint32_t>(number),source);
+            if(source)gst_object_unref(source);
+            if(!media->windowCapture)return false;
+        }
+#endif
         GstStateChangeReturn started=gst_element_set_state(media->pipeline,GST_STATE_PLAYING);
         if(started==GST_STATE_CHANGE_FAILURE){
             // For ordinary video files allow the periodic startup recovery to
@@ -4583,12 +4663,12 @@ static void pm_preview_toggle(Layer& l){
     std::error_code ec;
     auto stamp=std::filesystem::last_write_time(l.source,ec);
     if(ec)return;
-    auto key=l.source+"\n"+std::to_string(stamp.time_since_epoch().count())+"\n"+std::to_string(start)+":"+std::to_string(end);
+    auto key=l.source+"\n"+std::to_string(static_cast<long long>(stamp.time_since_epoch().count()))+"\n"+std::to_string(start)+":"+std::to_string(end);
     g_preview.group=l.sourceGroup;g_preview.media=l.media;g_preview.status.clear();
     if(auto it=g_previewCache.find(key);it!=g_previewCache.end()){
         g_preview.status=pm_preview_apply(l,it->second)?"":"STANDBILD NICHT VERFUEGBAR";return;
     }
-    auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
+    auto exe=pm_executable_path(ec);
     auto script=(exe.parent_path()/"video_preview.py").string();
     if(ec || !std::filesystem::is_regular_file(script,ec)){g_preview.status="ANALYSE FEHLT";return;}
     char tmp[]="/tmp/mapper-preview-XXXXXX";
@@ -4598,7 +4678,11 @@ static void pm_preview_toggle(Layer& l){
     const std::string a=std::to_string(start),b=std::to_string(end);
     char* const args[]={const_cast<char*>("python3"),const_cast<char*>(script.c_str()),
         const_cast<char*>(l.source.c_str()),const_cast<char*>(a.c_str()),const_cast<char*>(b.c_str()),nullptr};
+#ifdef __APPLE__
+    char** environ=*_NSGetEnviron();
+#else
     extern char** environ;
+#endif
     posix_spawn_file_actions_t actions;posix_spawnattr_t attrs;
     int rc=posix_spawn_file_actions_init(&actions);const bool actionsOk=rc==0;
     if(!rc)rc=posix_spawn_file_actions_adddup2(&actions,fd,STDOUT_FILENO);
@@ -6496,7 +6580,7 @@ static void draw_pie_center(const Window& w) {
 static const std::string& pm_running_version(){
     static const std::string installed=[](){
         std::error_code ec;
-        const auto bin=std::filesystem::read_symlink("/proc/self/exe",ec);
+        const auto bin=pm_executable_path(ec);
         if(ec)return std::string("UNBEKANNT");
         std::ifstream versionFile(bin.parent_path()/"VERSION");
         std::string version;
@@ -7783,7 +7867,7 @@ static std::string dialog_shell_quote(const std::string& s){
 // EDIT-only chooser, including explicitly requested local discovery.
 static std::string pm_choose_ip_camera(const std::string& current={}){
     std::error_code ec;
-    const auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
+    const auto exe=pm_executable_path(ec);
     if(ec)return {};
     std::string cmd="python3 "+dialog_shell_quote((exe.parent_path()/"ip_camera_dialog.py").string());
     if(pm_ip_camera::is_source(current))cmd+=" --current "+dialog_shell_quote(pm_ip_camera::uri(current));
@@ -7868,6 +7952,24 @@ static std::string pm_physarum_auto_source(){
     auto cpu=pm_physarum_source(false);
     return cpu.empty()?pm_physarum_source(true):cpu;
 }
+#ifdef __APPLE__
+static int pm_choose_from_list(const char* title,const char* message,const std::vector<std::string>& labels){
+    std::vector<SDL_MessageBoxButtonData> buttons;
+    for(size_t i=0;i<labels.size();++i)
+        buttons.push_back({0,static_cast<int>(i),labels[i].c_str()});
+    buttons.push_back({SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT,-1,"Abbrechen"});
+    const SDL_MessageBoxData dialog{
+        SDL_MESSAGEBOX_INFORMATION,SDL_GL_GetCurrentWindow(),title,message,
+        static_cast<int>(buttons.size()),buttons.data(),nullptr
+    };
+    int choice=-1;
+    if(SDL_ShowMessageBox(&dialog,&choice)!=0){
+        fprintf(stderr,"[Dialog] %s: %s\n",title,SDL_GetError());
+        return -1;
+    }
+    return choice>=0 && static_cast<size_t>(choice)<labels.size()?choice:-1;
+}
+#endif
 static std::string pm_pick_installed_plugin(){
     // One source picker for all locally installed plugins. No server or catalog.
     const auto base=pm_private_plugin_root();
@@ -7903,6 +8005,12 @@ static std::string pm_pick_installed_plugin(){
         entries.push_back({"Blobtracker · Kamera","@blobtracker"});
     if(entries.empty())return "@mapper-no-plugins";
     std::sort(entries.begin(),entries.end());
+#ifdef __APPLE__
+    std::vector<std::string> labels;
+    for(const auto& item:entries)labels.push_back(item.first);
+    const int choice=pm_choose_from_list("MOPPER · Plugins","Installierte Quelle auswählen",labels);
+    return choice>=0?entries[choice].second:std::string{};
+#endif
     std::string cmd="zenity --list --title='MOPPER · Lokale Plugins' --width=690 --height=520 "
         "--text='Installierte Quelle auswählen:' --column=Plugin --column=Datei --print-column=2 ";
     for(const auto& e:entries)cmd+=dialog_shell_quote(e.first)+" "+dialog_shell_quote(e.second)+" ";
@@ -7918,7 +8026,7 @@ static std::string pm_pick_installed_plugin(){
 static void pm_run_plugin_manager(const char* action){
     // Explicit menu action only; no installer running in projection loop.
     std::error_code ec;
-    auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
+    auto exe=pm_executable_path(ec);
     if(ec){
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · Plugins",
             "Installationsordner des laufenden MOPPER konnte nicht gefunden werden.",nullptr);
@@ -7940,7 +8048,7 @@ static void pm_run_plugin_manager(const char* action){
 
 static bool pm_run_plugin_catalog(){
     std::error_code ec;
-    auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
+    auto exe=pm_executable_path(ec);
     if(ec)return false;
     const auto script=exe.parent_path()/"plugin_catalog.py";
     if(!std::filesystem::is_regular_file(script)){
@@ -7958,12 +8066,15 @@ static bool pm_run_plugin_catalog(){
 }
 
 static std::string pick_file_zenity(bool modulesOnly=false) {
+#ifdef __APPLE__
+    return pm_macos::choose_file(modulesOnly?2:1);
+#endif
     std::string command="zenity --file-selection ";
     if(modulesOnly){
         command+="--title='MOPPER: Code / Modul laden' ";
         std::error_code ec;
         // Resolve relative to the executable, not to an arbitrary launcher CWD.
-        auto base=std::filesystem::read_symlink("/proc/self/exe",ec);
+        auto base=pm_executable_path(ec);
         std::filesystem::path dir;
         if(!ec)dir=base.parent_path()/"modules";
         if(ec || !std::filesystem::is_directory(dir)){
@@ -7995,6 +8106,11 @@ static std::string pick_file_zenity(bool modulesOnly=false) {
 struct MapperCameraDevice { std::string path; std::string label; };
 static std::vector<MapperCameraDevice> mapper_video_devices(){
     std::vector<MapperCameraDevice> cameras;
+#ifdef __APPLE__
+    const auto names=pm_macos::camera_names();
+    for(size_t index=0;index<names.size();++index)
+        cameras.push_back({"/dev/video"+std::to_string(index),names[index]});
+#else
     namespace fs=std::filesystem;
     std::error_code ec;
     for(const auto& entry:fs::directory_iterator("/dev",ec)){
@@ -8048,6 +8164,7 @@ static std::vector<MapperCameraDevice> mapper_video_devices(){
             pclose(list);
         }
     }
+#endif
     std::sort(cameras.begin(),cameras.end(),[](const auto& a,const auto& b){
         return a.path<b.path;
     });
@@ -8055,6 +8172,18 @@ static std::vector<MapperCameraDevice> mapper_video_devices(){
 }
 static std::string mapper_pick_video_device(){
     const auto devices=mapper_video_devices();
+#ifdef __APPLE__
+    if(devices.empty()){
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,"MOPPER · Kamera",
+            "macOS meldet MOPPER keine Kamera.",SDL_GL_GetCurrentWindow());
+        return {};
+    }
+    if(devices.size()==1)return devices.front().path;
+    std::vector<std::string> labels;
+    for(const auto& device:devices)labels.push_back(device.label);
+    const int choice=pm_choose_from_list("MOPPER · Kamera","Aufnahmegerät auswählen",labels);
+    return choice>=0?devices[choice].path:std::string{};
+#endif
     if(devices.empty()){
         fprintf(stderr,"[Kamera] Keine USB- oder CSI-Kamera gefunden.\n");
         if(std::getenv("DISPLAY") || std::getenv("WAYLAND_DISPLAY")){
@@ -8085,7 +8214,7 @@ static std::string mapper_pick_video_device(){
 }
 static std::string mapper_demo_path(const char* relative){
     std::error_code ec;
-    const auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
+    const auto exe=pm_executable_path(ec);
     if(ec)return {};
     const auto path=exe.parent_path()/relative;
     if(!std::filesystem::is_regular_file(path,ec))return {};
@@ -11662,7 +11791,7 @@ static bool pm_set_autostart(bool on){
         return false;
     }
     // Die lauffaehige Installation liefert run-autostart.sh mit.
-    const auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
+    const auto exe=pm_executable_path(ec);
     if(ec){fprintf(stderr,"[Autostart] Programmpfad unlesbar: %s\n",ec.message().c_str());return false;}
     const char* dataBase=std::getenv("XDG_DATA_HOME");
     const char* homeBase=std::getenv("HOME");
@@ -12036,7 +12165,7 @@ static bool pm_prepare_media_session(Window& w,const char* mode,const std::strin
     }
     if(!pm_session_save_project(w))return false;
     std::error_code ec;
-    auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
+    auto exe=pm_executable_path(ec);
     auto script=exe.parent_path()/"media_optimizer.py";
     if(ec || !std::filesystem::is_regular_file(script)){
         pm_session_error(w,"Medienoptimierer fehlt im installierten Release.");return false;
@@ -12068,7 +12197,11 @@ static bool pm_prepare_media_session(Window& w,const char* mode,const std::strin
         const_cast<char*>("--mode"),const_cast<char*>(selectedMode.c_str()),
         const_cast<char*>("--geometry"),const_cast<char*>(geometry.c_str()),
         const_cast<char*>("--selected"),const_cast<char*>(selected.c_str()),nullptr};
+#ifdef __APPLE__
+    char** environ=*_NSGetEnviron();
+#else
     extern char **environ;
+#endif
     pid_t child=-1;
     posix_spawnattr_t attrs;
     int status=posix_spawnattr_init(&attrs);
@@ -12277,7 +12410,7 @@ static void pie_execute(Window& w, PieAction a) {
         // Imported shaders become ordinary persistent .cfg + .glsl sources.
         // The Python helper runs only when SHADERTOY is selected: no frame overhead.
         std::error_code ec;
-        auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
+        auto exe=pm_executable_path(ec);
         std::filesystem::path helper;
         if(!ec)helper=exe.parent_path()/"shadertoy_import.py";
         if(ec || !std::filesystem::is_regular_file(helper)) {
@@ -12434,12 +12567,34 @@ static void pie_execute(Window& w, PieAction a) {
         const float cx=w.pie.cx,cy=w.pie.cy;
         pie_close(w);
         std::string source;
+#ifdef __APPLE__
+        const auto windows=pm_macos::windows();
+        if(windows.empty()){
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,"MOPPER · Fensterquelle",
+                "Bitte ein Fenster mit Titel öffnen und MOPPER die Bildschirmaufnahme in den Systemeinstellungen erlauben.",w.sdl);
+            return;
+        }
+        std::string command="zenity --list --title='MOPPER · Fensterquelle' --width=640 "
+                            "--height=420 --column=ID --column=Fenster --hide-column=1 --print-column=1";
+        for(const auto& item:windows)
+            command+=" "+std::to_string(item.first)+" "+dialog_shell_quote(item.second);
+        if(FILE* dialog=popen(command.c_str(),"r")){
+            char choice[64]={};
+            const bool read=fgets(choice,sizeof(choice),dialog)!=nullptr;
+            if(pclose(dialog)==0 && read){
+                std::string id=choice;
+                id.erase(id.find_last_not_of("\r\n")+1);
+                source="window:mac:"+id;
+            }
+        }
+#else
         if(std::getenv("WAYLAND_DISPLAY") || !std::getenv("DISPLAY")){
             source="window:portal:new:"+std::to_string(SDL_GetTicks64())+"_"+std::to_string(g_nextSourceGroup);
         } else {
             fprintf(stderr,"[Fensterquelle] Bitte das Pygame-/Programmfenster anklicken (Alt+Tab falls verdeckt).\n");
             source=pm_window::select_x11_window();
         }
+#endif
         if(source.empty())return;
         if(add_layer(w,source,cx,cy)){
             save_state(g_statePath,true);
@@ -12749,10 +12904,18 @@ static void pie_execute(Window& w, PieAction a) {
         pie_close(w);return;
     case PA_UPDATE_OPEN:
     case PA_UPDATE_ROLLBACK: {
+#ifdef __APPLE__
+        pie_close(w);
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,"MOPPER · Update",
+            "Für macOS gibt es in diesem Paket keinen signierten Update-Kanal. Mac-Versionen werden separat installiert.",w.sdl);
+        return;
+#endif
         const bool wantsRollback=(a==PA_UPDATE_ROLLBACK);
         pie_close(w);
         // GUI remains responsive: launch an independent signed update helper.
-        const auto executable=std::filesystem::read_symlink("/proc/self/exe");
+        std::error_code executableError;
+        const auto executable=pm_executable_path(executableError);
+        if(executableError)return;
         const std::string helper=(executable.parent_path()/"update-ui.sh").string();
         const pid_t mapperPid=getpid();
         const pid_t p=fork();
@@ -17042,6 +17205,16 @@ static void pm_set_window_icon(SDL_Window* sdl_window) {
     SDL_Surface* icon = IMG_Load("mapper-icon.png");
     if (icon) { SDL_SetWindowIcon(sdl_window, icon); SDL_FreeSurface(icon); }
 }
+static int pm_gl_profile(){
+#ifdef __APPLE__
+    // Cocoa exposes fixed-function OpenGL and GLSL 1.20 through its legacy context.
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION,2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION,1);
+    return 0;
+#else
+    return SDL_GL_CONTEXT_PROFILE_COMPATIBILITY;
+#endif
+}
 static Window* create_window(int displayIdx, bool startWindowed) {
     int nDisp = SDL_GetNumVideoDisplays();
     if (displayIdx < 0 || displayIdx >= nDisp) displayIdx = 0;
@@ -17049,7 +17222,7 @@ static Window* create_window(int displayIdx, bool startWindowed) {
     SDL_GetDesktopDisplayMode(displayIdx, &dm);
     int winW = startWindowed ? 1280 : dm.w;
     int winH = startWindowed ? 720  : dm.h;
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, pm_gl_profile());
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     uint32_t flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE;
     if (!startWindowed) flags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
@@ -17714,7 +17887,7 @@ static void show_editor_window(bool overview) {
         // current BEFORE SDL_GL_CreateContext. The tool has zero media layers.
         SDL_GL_MakeCurrent(g_editor->sdl,g_editor->gl);
         SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT,1);
-        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+        SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,pm_gl_profile());
         const bool multiDisplay=SDL_GetNumVideoDisplays()>1;
         const float sc=pm_ui_display_scale(monitor);
         const int width=std::min(pm_ui_scale::physical(multiDisplay?1920:1180,sc),std::max(420,bounds.w-(multiDisplay?48:80)));
@@ -19493,13 +19666,18 @@ int main(int argc, char** argv) {
             save_state(g_statePath,true);
             // Use logind via systemctl; do not request root rights or change system crontab.
             // A desktop login session normally authorizes this through polkit.
-            int rc=std::system("systemctl poweroff");
+#ifdef __APPLE__
+            const int rc=std::system("/usr/bin/osascript -e 'tell application \"System Events\" to shut down'");
+            const char* shutdownError="macOS hat die Abschaltung nicht ausgeführt. Bitte die Automatisierungsfreigabe prüfen.";
+#else
+            const int rc=std::system("systemctl poweroff");
+            const char* shutdownError="Linux hat die Abschaltung nicht ausgefuehrt. Bitte systemctl poweroff und die Benutzerrechte pruefen.";
+#endif
             if(rc!=0){
                 fprintf(stderr,"[SYSTEM] Abschalten fehlgeschlagen (Status %d).\n",rc);
                 SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
                     "MOPPER: Abschalten fehlgeschlagen",
-                    "Linux hat die Abschaltung nicht ausgefuehrt. "
-                    "Bitte systemctl poweroff und die Benutzerrechte pruefen.",
+                    shutdownError,
                     g_editor?g_editor->sdl:nullptr);
             }
         }
@@ -20271,7 +20449,7 @@ int main(int argc, char** argv) {
         }
         // Do not keep old camera/GL/serial resources across sessions.
         std::error_code ec;
-        auto exe=std::filesystem::read_symlink("/proc/self/exe",ec);
+        auto exe=pm_executable_path(ec);
         if(ec){fprintf(stderr,"[SESSION] Programmdatei nicht gefunden: %s\n",ec.message().c_str());return 1;}
         const std::string binary=exe.string();
         // Active session pointer is already persisted for exhibition autostart.
