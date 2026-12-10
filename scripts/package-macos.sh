@@ -90,15 +90,44 @@ plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --sign - "$bundle/Contents/Resources/pimapper-modular"
 codesign --force --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
-# Bound the smoke test: a graphical executable must never hang the CI job.
+# Run the media checks before launching MOPPER so failures can be isolated.
+if [[ "MOPPER_BUNDLE_MEDIA:-0}" == 1 ]]; then
+    R="$bundle/Contents/Resources/runtime"
+    export GST_PLUGIN_SYSTEM_PATH_1_0="$R/gstreamer-1.0"
+    export GST_PLUGIN_PATH_1_0=""
+    export GST_PLUGIN_SCANNER="$R/bin/gst-plugin-scanner"
+    export GST_REGISTRY="$stage/gstreamer-test-registry.bin"
+    for element in appsrc appsink avfvideosrc intervideosrc intervideosink; do
+        echo "Checking bundled GStreamer element: $element"
+        python3 -c 'import subprocess,sys; subprocess.run(sys.argv[1:], check=True, timeout=60)' "$R/bin/gst-inspect-1.0" "$element" >/dev/null
+    done
+fi
 echo 'Running bounded app smoke test'
 python3 - "$bundle/Contents/MacOS/MOPPER" <<'SMOKE'
-import subprocess, sys
-try:
-    result = subprocess.run([sys.argv[1], '--help'], timeout=30)
-except subprocess.TimeoutExpired:
-    raise SystemExit('MOPPER --help did not terminate within 30 seconds')
-raise SystemExit(result.returncode)
+import os, subprocess, sys, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as d:
+    log = Path(d)/'dyld.log'
+    sample = Path(d)/'sample.txt'
+    env = dict(os.environ, DYLD_PRINT_LIBRARIES='1')
+    with log.open('w') as f:
+        p = subprocess.Popen([sys.argv[1], '--help'], env=env, stdout=f, stderr=f)
+        try:
+            rc = p.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            print('MOPPER --help timed out; collecting process sample', flush=True)
+            try:
+                subprocess.run(['/usr/bin/sample', str(p.pid), '3', '1', '-file', str(sample)], timeout=15, check=False)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                print(exc)
+            finally:
+                p.kill()
+                p.wait()
+            if sample.exists():
+                print(sample.read_text(errors='replace')[:24000], flush=True)
+            rc = 124
+    print(log.read_text(errors='replace')[-24000:], flush=True)
+    raise SystemExit(rc)
 SMOKE
 mv "$bundle" "$app"
 printf 'MOPPER.app wurde erstellt. Öffne sie im Finder.\n'
