@@ -1,0 +1,15 @@
+MAPPER 1.3.42 – lokaler Entwicklungsstand
+
+Umgesetzt:
+- BLOB direkt im Rechtsklick-Pie auf Blobtracker-Ebenen.
+- Keine blockierenden Status-Popups nach Live-Parameter-Änderungen.
+- Trigger-Playtime fuer zeitbasierte visuelle Quellen bis 0,1 s; unter 1 s in 0,1-s-Schritten.
+- GStreamer BGRA-RGBA-Kamerafix aus 1.3.39 beibehalten.
+
+Noch nicht umgesetzt / nicht getestet:
+- Gleichzeitiges Oeffnen derselben USB-Kamera als normale Kamera + Blobtracker.
+- Gemeinsamer Fade-Balken mit zwei Handles (bisher ein Ring mit getrennten Segmenten).
+- Stufenlose Blob-Regler oder Speicherung pro Ebene.
+- C++-Build und Live-Test auf Ubuntu / Pi.
+
+Die normale QUELLE > KAMERA bleibt unveraendert. Kein Eingriff in Physarum.

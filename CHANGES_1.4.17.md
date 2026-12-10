@@ -1,0 +1,7 @@
+# MAPPER 1.4.17 BETA
+
+- IP-Kamera: RTSP über TCP (wie erfolgreicher gst-launch-Test), TCP-Timeout 5 s. Für RTSPS/HTTPS kann die Zertifikatsprüfung ausdrücklich pro Quelle ausgeschaltet werden; Standard bleibt Prüfung. Nur bei bekannten Kameras im vertrauenswürdigen Netz verwenden. Ausnahme in der Session gespeichert.
+- QUELLEN: Doppelklick auf eine IP-Kamera bzw. IP-ADRESSE ÄNDERN. Adresse wird vorbefüllt. Mapping-Geometrie, FX, Trigger und SourceGroup bleiben erhalten. Gleiche Adresse erneut wählen versucht Neustart, soweit Decoder nicht von fremder SourceGroup geteilt wird.
+- Lokale Stream-Suche als ausdrückliche EDIT-Aktion. Prüft gängige Ports/Pfade im direkt angeschlossenen privaten IPv4-Netz (max. 512 Hosts, /24-Ausschnitt pro Interface). Zeigt RTSP-SDP bzw. Multipart-MJPEG-Antworten; offene RTSP-Ports und 401 werden als Hinweise gekennzeichnet, nicht als bestätigter Bildempfang. Keine Passwortsuche, ONVIF-, mDNS- oder beliebige Stream-Pfad-Erkennung. Keine öffentlichen Adressen. Dialog wartet modal im EDIT-Modus.
+- IP-Kameras werden nicht mehr in der Render-Schleife nach Video-Position/Dauer gefragt. Kein automatischer Neustart bei EOS; manuelles Bearbeiten möglich. Kein vollständiger asynchroner Lifecycle oder automatischer Reconnect in dieser Version.
+- Tests: lokale simulierte RTSP/RTSPS- und MJPEG-Antworten, URI-Parser, tatsächlicher MJPEG-Empfang (3 Frames) erfolgreich. Kein vollständiger C++-Build wegen fehlender SDL/GStreamer-Entwicklungsbibliotheken; keine Hardware-RTSPS- oder GUI-Tests.

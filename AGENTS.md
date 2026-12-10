@@ -1,0 +1,1 @@
+MOPPER 1.4.27: ein gemeinsamer Quellstand universal für x86_64 und aarch64. Interne mapper-Pfade, Session-Kompatibilität und Plugin-ABI beibehalten. Build: bash build.sh --universal. Signierte Updates: zwei Plattformmanifeste, ein gemeinsames Archiv. Alte FULL/LITE-Kanäle unverändert lassen. Keine privaten Schlüssel in Releasepakete.

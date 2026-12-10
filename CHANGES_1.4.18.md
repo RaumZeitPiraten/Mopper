@@ -1,0 +1,1 @@
+# 1.4.18: Globales Justierbild T/F6 auf aktiven Ausgaengen, pixelgenaues Raster, Kreis, Farbbalken, Graustufen, Fokusstreifen und Aufloesung. Shift+T: Trigger-ID-Editor. Kein Mapping-Layer, keine Sessionaenderung.

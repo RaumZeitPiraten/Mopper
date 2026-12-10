@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="MOPPER">
+  <rect width="128" height="128" rx="28" fill="#0c1115"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M23 33 84 22 106 92 36 105Z" stroke="#9fc8d3" stroke-width="3.5" opacity=".55"/>
+    <path d="M29 67 83 43 95 89 39 92Z" fill="#0e9099" fill-opacity=".18" stroke="#bfe8ed" stroke-width="4"/>
+    <path d="M29 67 84 22M83 43 106 92" stroke="#36c6c6" stroke-opacity=".5" stroke-width="2"/>
+  </g>
+  <g fill="#48dcdd" stroke="#0c1115" stroke-width="3">
+    <circle cx="29" cy="67" r="6"/><circle cx="83" cy="43" r="6"/><circle cx="95" cy="89" r="6"/><circle cx="39" cy="92" r="6"/>
+  </g>
+</svg>

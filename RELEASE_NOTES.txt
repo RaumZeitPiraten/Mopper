@@ -1,0 +1,1 @@
+1.4.26: MIC FFT im Werkzeugfenster, Marker-ID 1-30, Drag-to-trash, Testbild-Sprueche. Lokale unsignierte Entwicklungsbeta.

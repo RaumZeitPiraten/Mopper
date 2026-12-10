@@ -1,0 +1,278 @@
+:root{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;background:#091318;color:#d8e7ec;--accent:#28d9d1;--panel:#10222b;--border:#28424e;--muted:#8aa7b1;color-scheme:dark}*{box-sizing:border-box}body{margin:0}header{position:sticky;top:0;z-index:9;display:flex;align-items:center;justify-content:space-between;padding:18px 16px;background:#071013;border-bottom:1px solid #28424e}header b{color:var(--accent);letter-spacing:.06em;font-size:19px}header span{font-size:12px;letter-spacing:.1em;color:#a8bdc6}header small{font-size:10px;letter-spacing:.07em;color:#e5b95a}header small.ok{color:var(--accent)}main{max-width:900px;padding:14px;margin:0 auto}.tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;position:sticky;top:56px;background:#091318;z-index:8;padding:6px 0 12px}.tab{background:var(--panel);border:1px solid var(--border);border-radius:7px;min-height:43px;color:#a9bfc7;font-size:12px;letter-spacing:.04em}.tab.active{border-color:var(--accent);background:#10504f;color:#fff}.section-title{display:flex;justify-content:space-between;color:var(--accent);font-size:13px;font-weight:650;letter-spacing:.1em;margin:9px 0 10px}.section-title span{font-size:11px;color:var(--muted)}.card{border:1px solid #29434e;background:var(--panel);border-radius:10px;margin:8px 0;padding:13px}.source{display:flex;align-items:center;gap:9px}.source button.name{flex:1;text-align:left;min-width:0;padding:12px;background:transparent;border:0;color:#edf9fa;font-size:14px;cursor:pointer}.source.selected{border-color:var(--accent);background:#123537}.source small{color:var(--muted);display:block;font-size:11px;margin-top:5px}.source .switch{flex-shrink:0}.switch{background:#30424b;color:#e4eef1;border:1px solid #4a6370;border-radius:18px;padding:9px 14px;min-width:62px}.switch.on{background:#13736f;border-color:var(--accent)}.hidden{display:none}.muted{color:var(--muted);font-size:13px;line-height:1.5}h3{font-size:14px;font-weight:600;margin-top:0}.param{border-bottom:1px solid #253c47;padding:13px 0}.param:last-child{border-bottom:0}.param-head{display:flex;justify-content:space-between;gap:8px;align-items:baseline;margin-bottom:12px;font-size:13px}.param-head .value{font-variant-numeric:tabular-nums;color:var(--accent)}input[type="range"]{appearance:none;width:100%;height:5px;border-radius:3px;background:#294b57;outline:0;margin:12px 0;touch-action:pan-y}input[type="range"]::-webkit-slider-thumb{appearance:none;width:24px;height:24px;background:#eaffff;border:3px solid #159b96;border-radius:50%}input[type="range"]::-moz-range-thumb{width:22px;height:22px;background:#eaffff;border:3px solid #159b96;border-radius:50%}.param input:disabled{opacity:.35}.param .lfo{color:#f5c36a;font-size:11px;margin-top:5px}#alert{position:fixed;bottom:14px;left:12px;right:12px;max-width:880px;margin:auto;pointer-events:none;color:#f2bd77;text-align:center}button{cursor:pointer;touch-action:manipulation}button:focus-visible{outline:2px solid var(--accent)}@media(min-width:600px){header{padding-inline:26px}main{padding:22px}.tabs{top:62px}}
+
+.transport{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;margin-top:16px}
+.transport button{min-height:48px;border:1px solid var(--border);border-radius:8px;background:#20343e;color:#ecf8fa;font-weight:650;font-size:12px;letter-spacing:.025em}
+.transport button.on{border-color:var(--accent);background:#155552;color:white}
+.transport button:disabled{opacity:.35;cursor:default}
+select{display:block;width:100%;margin:8px 0;background:#0d1e27;border:1px solid var(--border);color:#eaffff;border-radius:7px;min-height:48px;font-size:14px;padding:8px}
+.time-info{display:flex;justify-content:space-between;color:var(--muted);font-size:12px;margin:17px 0 8px;font-variant-numeric:tabular-nums}
+progress{width:100%;height:8px;appearance:none;border:0;border-radius:4px;overflow:hidden;background:#28434e}
+progress::-webkit-progress-bar{background:#28434e}progress::-webkit-progress-value{background:var(--accent)}progress::-moz-progress-bar{background:var(--accent)}
+.source .move-group{display:flex;gap:3px;flex-shrink:0}.source .move{background:#1c343e;border:1px solid var(--border);color:var(--accent);border-radius:6px;width:29px;height:39px;padding:0;font-size:16px}
+.source .move:disabled{opacity:.22}
+@media(max-width:390px){.tab{font-size:10px;padding:4px 1px}.source{gap:4px}.source button.name{font-size:12px;padding:8px 3px}.source .switch{min-width:45px;padding:9px 5px}.card{padding:10px}}
+
+/* 1.3.93: fixed safe scroll zones, even in portrait mobile browsers. */
+main{padding:14px clamp(38px,9.5vw,52px);max-width:1020px}
+@media(min-width:600px){main{padding:22px 52px}}
+@media(max-width:490px){.tabs{grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}.tab{font-size:10px;min-height:39px;letter-spacing:0;padding:3px 1px}.card{padding:10px}}
+/* One clip rail with six separately touchable handles; blank area scrolls. */
+.timeline-title{display:flex;justify-content:space-between;gap:9px;font-weight:700;font-size:12px;color:var(--accent)}
+.timeline-title small{font-weight:500;color:var(--muted);font-size:10px}
+.timeline-editor{position:relative;height:184px;margin:12px 3px 0;user-select:none;-webkit-user-select:none;touch-action:pan-y}
+.timeline-rail{position:absolute;left:0;right:0;top:43px;height:56px;background:#091820;border:1px solid #33515a;border-radius:6px;pointer-events:none;overflow:hidden}
+.timeline-clip{position:absolute;top:0;bottom:0;background:#135d5e88;border-left:1px solid #46dad2;border-right:1px solid #46dad2}
+.fade-graphic{position:absolute;top:0;bottom:0;background:#38b7ad77;pointer-events:none}
+.blur-graphic{position:absolute;bottom:0;height:12px;background:#4f91e6bb;pointer-events:none}
+.timeline-playhead{position:absolute;top:34px;bottom:34px;border-left:2px solid #f7d683;pointer-events:none;opacity:.9}
+.timeline-seek-grip{position:absolute;z-index:5;top:140px;width:40px;height:38px;transform:translateX(-50%);padding:0;background:transparent;border:0;color:#f7d683;font-size:24px;line-height:1;touch-action:none;cursor:grab;-webkit-tap-highlight-color:transparent}
+.timeline-seek-grip:active{cursor:grabbing;filter:drop-shadow(0 0 5px #f7d683)}
+.tl-handle{position:absolute;z-index:4;display:grid;place-items:center;width:36px;height:37px;transform:translateX(-50%);padding:0;background:transparent;border:0;color:#f4feff;font-size:22px;line-height:1;touch-action:none;cursor:grab;-webkit-tap-highlight-color:transparent}
+.tl-handle[data-type^="fade"]{top:2px;font-size:21px}
+.tl-handle[data-type^="trim"]{top:52px;font-size:28px;font-weight:700;text-shadow:0 0 7px #15232b}
+.tl-handle[data-type^="blur"]{top:98px;color:#5bb5ff;font-size:26px}
+.tl-handle:active{cursor:grabbing;filter:drop-shadow(0 0 6px #70f8f0)}
+.tl-small-label{position:absolute;font-size:10px;color:#87a8b1;left:0;letter-spacing:.08em;pointer-events:none}
+.tl-label-fade{top:11px}.tl-label-blur{top:119px}
+.tl-times{display:flex;justify-content:space-between;gap:8px;color:#a8c2c7;font-size:11px;font-variant-numeric:tabular-nums;margin-top:-4px}
+.timeline-help{margin-bottom:0}
+/* Joystick: inert outside the pad, touch-captured only inside it. */
+.pad-mode-row{display:grid;grid-template-columns:1fr 1fr;gap:7px;margin:14px 0}
+.pad-mode,.speed{background:#20343e;border:1px solid var(--border);border-radius:8px;color:#dfebed;padding:12px 5px;font-size:12px;font-weight:650;min-height:42px}
+.pad-mode.on,.speed.on{background:#135c59;border-color:var(--accent);color:#fff}
+.joystick{width:min(100%,292px);aspect-ratio:1;position:relative;margin:14px auto;background:radial-gradient(circle at center,#153b40 0%,#0b252e 65%,#102c34 100%);border:1px solid #44737d;border-radius:18px;touch-action:none;user-select:none;-webkit-user-select:none;overscroll-behavior:contain;box-shadow:inset 0 0 30px #03090b}
+.joy-ring{position:absolute;left:20%;top:20%;width:60%;height:60%;border:1px solid #347179;border-radius:50%;pointer-events:none}
+.joy-hline,.joy-vline{position:absolute;background:#32656f66;pointer-events:none}
+.joy-hline{left:9%;right:9%;top:50%;height:1px}.joy-vline{top:9%;bottom:9%;left:50%;width:1px}
+.joy-hint{position:absolute;color:#75b8b7;font-size:18px;pointer-events:none}.joy-top{top:12px;left:50%;transform:translateX(-50%)}.joy-bottom{bottom:12px;left:50%;transform:translateX(-50%)}.joy-left{left:12px;top:50%;transform:translateY(-50%)}.joy-right{right:12px;top:50%;transform:translateY(-50%)}
+.joystick-knob{position:absolute;left:50%;top:50%;width:58px;height:58px;transform:translate(-50%,-50%);background:radial-gradient(circle at 42% 35%,#d7ffff,#42d7cf 67%,#14918d);border:3px solid #c7ffff;border-radius:50%;box-shadow:0 3px 20px #00c7bf42;pointer-events:none}
+.joystick.disabled{opacity:.28;pointer-events:none}.pad-help{text-align:center;min-height:39px;margin:8px 0 14px}
+.pad-speed{display:flex;gap:5px;align-items:center;justify-content:space-between}.pad-speed span{font-size:10px;color:var(--muted);margin-right:3px}.pad-speed .speed{flex:1;font-size:10px;padding:9px 2px;min-height:35px}
+.transform-readout{font-variant-numeric:tabular-nums;font-size:12px;color:#a9c4c8;min-height:22px;margin-top:9px}
+
+/* 1.3.94: three independent controls with explicit motion and neutral return. */
+.motion-console{display:flex;justify-content:center;align-items:center;gap:9px;margin:18px 0 5px}
+.rotation-dial{position:relative;flex:none;width:min(75%,240px);aspect-ratio:1;border:1px solid #385963;border-radius:50%;background:radial-gradient(circle,#142f39 0,#0b2029 66%,#0f2830 100%)}
+.rotation-guide{position:absolute;inset:6px;border:2px dashed #3f7b80;border-radius:50%;pointer-events:none}
+.rotation-label{position:absolute;left:0;right:0;bottom:12px;color:#65b8b5;font-size:10px;letter-spacing:.08em;text-align:center;pointer-events:none}
+.rotation-track{position:absolute;inset:-1px;z-index:2;border-radius:50%;touch-action:none;user-select:none;-webkit-user-select:none;cursor:grab}
+.rotation-knob{position:absolute;left:50%;top:3px;transform:translate(-50%,-50%);width:34px;height:34px;display:grid;place-items:center;border-radius:50%;background:#c4f7f3;color:#063b3c;border:3px solid #109c98;box-shadow:0 1px 15px #00d6cd67;font-size:20px;pointer-events:none}
+.motion-console .joystick{position:absolute;z-index:4;width:62%;height:62%;aspect-ratio:1;left:19%;top:19%;margin:0;border-radius:50%;background:#112a31;box-shadow:inset 0 0 12px #03090b}
+.motion-console .joystick-knob{width:47px;height:47px;font-size:25px;display:grid;place-items:center;color:#13494b;transform:translate(-50%,-50%)}
+.size-control{flex:none;width:45px;display:flex;flex-direction:column;align-items:center;gap:8px}
+.size-control>span{font-size:9px;letter-spacing:.035em;color:#96c9c9;writing-mode:vertical-rl;transform:rotate(180deg)}
+.size-control>small{font-size:12px;color:#73b7b7}
+.size-track{height:205px;width:42px;position:relative;border:1px solid #44737d;border-radius:24px;background:linear-gradient(#15554d,#142632 48%,#142632 52%,#15554d);touch-action:none;user-select:none;-webkit-user-select:none;cursor:ns-resize}
+.size-plus,.size-minus{position:absolute;left:0;right:0;text-align:center;color:#b2e3e1;font-size:21px;pointer-events:none}.size-plus{top:8px}.size-minus{bottom:8px}
+.size-midline{position:absolute;top:50%;left:6px;right:6px;height:2px;background:#63afaf;pointer-events:none}
+.size-knob{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:39px;height:35px;display:grid;place-items:center;background:#c4f7f3;color:#165658;border:3px solid #109c98;border-radius:17px;pointer-events:none;font-size:24px}
+@media(max-width:420px){.motion-console{gap:5px}.rotation-dial{width:min(76%,220px)}.size-control{width:40px}.size-track{width:38px;height:180px}}
+/* Remote O controls: real canvas crops and per-output warp are separate. */
+.projector-tools,.projector-actions{display:flex;gap:7px;margin:12px 0}
+.projector-tools button,.projector-actions button{flex:1;background:#1a353e;color:#d5f3f3;border:1px solid #45636a;border-radius:7px;min-height:43px;font-weight:650;font-size:12px}
+.projector-tools button.on{background:#125c57;border-color:#21dad1}
+.projector-actions button:disabled{opacity:.35}
+.projector-stage{background:#071319;border:1px solid #34505d;border-radius:8px;overflow:hidden;min-height:172px;margin:12px 0;touch-action:pan-y}
+.projector-stage svg{display:block;width:100%;height:auto;user-select:none;-webkit-user-select:none;touch-action:pan-y}
+.projector-stage .o-face,.projector-stage .o-grip{touch-action:none;cursor:grab}
+.projector-stage .o-face{fill:rgba(30,132,128,.20);stroke:#6ac9c7;stroke-width:4}
+.projector-stage .o-face.selected{fill:rgba(27,158,147,.33);stroke:#30f2e2;stroke-width:6}
+.projector-stage .o-grip{fill:#e0ffff;stroke:#15978f;stroke-width:4}
+.projector-stage .o-warp-face{fill:rgba(30,132,128,.14);stroke:#2ce6d8;stroke-width:5;pointer-events:none}
+.projector-stage .o-label{font-size:33px;fill:#edffff;pointer-events:none}
+.projector-stage .o-outline{fill:none;stroke:#4c6b70;stroke-width:3;stroke-dasharray:12 9;pointer-events:none}
+.param-group{margin-top:14px;color:#57c7c0;font-size:12px;font-weight:750;letter-spacing:.12em}
+
+/* 1.3.95: touch-friendly projectors, mirror toggles, native parameter types. */
+html,body{overscroll-behavior-y:contain}
+.mirror-row{display:flex;align-items:center;gap:6px;margin-top:13px;padding-top:12px;border-top:1px solid #264851}
+.mirror-row span{font-size:10px;color:var(--muted)}
+.mirror-button{flex:1;min-width:0;min-height:43px;border:1px solid #43626a;background:#192e36;color:#cce8e9;border-radius:8px;padding:6px 3px;font-size:11px;font-weight:700}
+.mirror-button.on{border-color:var(--accent);background:#11635f;color:white}
+.mirror-button:disabled{opacity:.33}
+.mac-switch{display:block;position:relative;width:64px;height:34px;flex-shrink:0;background:#344b55;border:1px solid #5a727d;border-radius:18px;padding:2px;transition:background .13s}
+.mac-switch.on{background:#13847c;border-color:#45dcd4}
+.mac-switch-thumb{display:block;width:28px;height:28px;border-radius:50%;background:#f4ffff;box-shadow:0 1px 4px #02080c88;transition:transform .13s}
+.mac-switch.on .mac-switch-thumb{transform:translateX(29px)}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.segment-control{display:flex;gap:4px;margin:9px 0 5px}
+.segment{flex:1;min-width:0;min-height:39px;background:#1b353f;border:1px solid #3c5963;border-radius:7px;color:#bbd7dd;font-size:11px;font-weight:700;padding:5px 1px}
+.segment.on{background:#12615c;border-color:#43d9d1;color:#fff}
+.param-head{align-items:center;min-height:34px;margin-bottom:6px}
+.lfo-modes{display:flex;align-items:center;gap:5px;margin:8px 0 3px}
+.lfo-caption{font-size:10px;color:#e8c482;margin-right:3px;font-weight:700}
+.lfo-mode{flex:1;min-width:0;min-height:36px;border-radius:7px;background:#1f3640;color:#c3d5d9;border:1px solid #405c66;font-size:11px;font-weight:700}
+.lfo-mode.on{background:#2f625c;border-color:#65d7c7;color:#fff}
+.lfo-dual{padding:4px 14px 3px}
+.lfo-dual-track{position:relative;height:44px;touch-action:pan-y;user-select:none;-webkit-user-select:none}
+.lfo-dual-track:before{content:"";position:absolute;top:20px;left:0;right:0;height:5px;background:#375561;border-radius:4px}
+.lfo-span{position:absolute;top:20px;height:5px;background:#44c4bb;pointer-events:none;border-radius:4px}
+.lfo-grip{position:absolute;top:2px;transform:translateX(-50%);width:40px;height:40px;border:0;padding:0;background:transparent;touch-action:none;cursor:grab;z-index:2}
+.lfo-grip:before{content:"";display:block;width:23px;height:23px;margin:auto;border-radius:50%;border:3px solid #2f9d9a;background:#ecffff;box-shadow:0 0 0 3px #0b2730}
+.lfo-grip:active:before{box-shadow:0 0 0 5px #29dfd85b}
+.lfo-values{white-space:pre;text-align:center;font-size:11px;color:#c0d7dd;font-variant-numeric:tabular-nums}
+.o-monitor-head{display:flex;justify-content:space-between;font-size:11px;color:#70c4c0;letter-spacing:.08em;font-weight:700}
+.monitor-overview{margin:9px 0 14px;touch-action:pan-y}
+.monitor-overview svg{display:block;width:100%;height:auto;max-height:180px}
+.o-monitor rect{fill:#1b2d36;stroke:#6a7e87;stroke-width:5}
+.o-monitor.active rect{fill:#13554f;stroke:#3baba6}
+.o-monitor.selected rect{stroke:#54eae2;stroke-width:9}
+.o-monitor text{fill:#d4eaea;pointer-events:none;font-weight:700}
+.o-monitor.inactive text{fill:#80939d}
+.o-monitor.active{cursor:pointer}
+.projector-chips{display:flex;flex-wrap:wrap;gap:6px;margin:3px 0 10px}
+.projector-chip{background:#1e343c;color:#c2dddd;border:1px solid #40636a;border-radius:7px;min-width:55px;min-height:40px;font-weight:700}
+.projector-chip.on{background:#0b625e;border-color:#58eae0;color:#fff}
+.projector-stage,.projector-stage svg,.projector-stage *{touch-action:none!important;-webkit-user-select:none;user-select:none}
+.projector-stage{overscroll-behavior:contain;min-height:0;overflow:hidden}
+.projector-stage .o-grip-group{cursor:grab;pointer-events:all}
+.projector-stage .o-grip-hit{fill:transparent;stroke:transparent;pointer-events:all}
+.projector-stage .o-grip{fill:#e6ffff;stroke:#098f88;stroke-width:4;pointer-events:none}
+@media(max-width:390px){.mirror-row span{font-size:9px}.mirror-button{font-size:10px}.segment{font-size:10px}.o-monitor-head{font-size:10px}}
+
+/* 1.3.96: denser one-line parameters and safe mobile size gestures. */
+.param-group{margin:10px 0 2px;font-size:11px;letter-spacing:.09em}
+.param{padding:5px 0;border-color:#243942}
+.param-head{font-size:11px;gap:3px;line-height:1.28;margin:0;min-height:0}
+.param-head .value{font-size:11px;white-space:nowrap}
+.param-inline{display:grid;grid-template-columns:minmax(0,1fr) minmax(106px,37%);align-items:center;gap:12px;min-height:43px}
+.param-inline .param-head{display:flex;flex-direction:column;justify-content:center;align-items:flex-end;text-align:right}
+.param-inline .param-control{display:flex;flex-direction:column;min-width:0}
+.param-control input[type="range"]{display:block;width:100%;margin:11px 0;min-height:20px;touch-action:pan-y}
+.param-switch,.param-enum{display:grid;grid-template-columns:minmax(96px,36%) minmax(0,1fr);gap:8px;align-items:center;min-height:41px}
+.param-switch .param-head{grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;margin:0}
+.param-switch .mac-switch{width:56px;height:30px;padding:2px}
+.param-switch .mac-switch-thumb{width:24px;height:24px}
+.param-switch .mac-switch.on .mac-switch-thumb{transform:translateX(26px)}
+.param-enum .param-head{margin:0}
+.param-enum .segment-control{margin:2px 0;gap:3px}
+.param-enum .segment{min-height:34px;font-size:9px;padding:4px 2px}
+.param-slider:has(.lfo-modes) .lfo-modes{margin:3px 0 1px;gap:4px}
+.lfo-mode{min-height:29px;font-size:10px}
+.lfo-dual{padding:2px 12px 0}
+.lfo-dual-track{height:40px}
+.lfo-dual-track:before,.lfo-span{top:18px}
+.lfo-grip{top:0}
+.lfo-values{font-size:10px;white-space:normal}
+/* Touch starts on the complete control, not just its 38px-wide visible track. */
+.motion-console,.motion-console *{touch-action:none!important;-webkit-user-select:none;user-select:none}
+.size-control{width:58px;gap:3px;touch-action:none;overscroll-behavior:none}
+.size-track{width:54px;touch-action:none}
+.size-knob{width:48px}
+@media(max-width:420px){.size-control{width:54px}.size-track{width:50px}.rotation-dial{width:min(72%,210px)}
+  .param-inline{gap:9px;grid-template-columns:minmax(0,1fr) minmax(102px,36%)}
+  .param-enum{grid-template-columns:minmax(87px,31%) minmax(0,1fr)}
+}
+
+/* Keep a generous touch target without turning the entire slider into a thick bar. */
+.param-control input[type="range"]{height:27px;min-height:27px;margin:4px 0;background:linear-gradient(#294b57,#294b57) center / 100% 4px no-repeat}
+.param-control input[type="range"].hidden{display:none}
+#projector-chooser.hidden{display:none}
+.projector-chips{margin:7px 0 6px}
+.projector-tools{margin:8px 0}
+.projector-actions{margin:8px 0}
+
+/* 1.3.97: left-side controls, compact mode switch and media transfer. */
+.param-switch,.param-enum{display:grid;grid-template-columns:minmax(0,1fr) minmax(102px,36%);gap:10px;align-items:center;min-height:42px}
+.param-switch .param-head{grid-column:auto;justify-content:flex-start;align-items:flex-end;text-align:right;flex-direction:column;margin:0}
+.param-switch .mac-switch{justify-self:start;margin-left:0}
+.param-enum .param-head{grid-column:2;grid-row:1;display:flex;align-items:flex-end;flex-direction:column;text-align:right;margin:0}
+.param-enum .segment-control{grid-column:1;grid-row:1;min-width:0;margin:2px 0}
+.runbar{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:1px 0 8px;padding:5px 8px;background:#12232a;border:1px solid #2b4d56;border-radius:8px}
+.runbar span{font-size:10px;letter-spacing:.08em;color:#98bac0;font-weight:650}
+.runbar span.is-run{color:#58dfc3}
+.runbar button{min-height:36px;padding:5px 15px;background:#12635d;border:1px solid #36bcb4;border-radius:7px;color:#fff;font-weight:750;font-size:11px}
+.runbar button.running{background:#23414b;border-color:#57727e}
+.runbar button:disabled{opacity:.5}
+.upload-row{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin:0 0 7px}
+.upload-row button{min-height:39px;padding:7px 10px;background:#155953;border:1px solid #2dad9f;border-radius:7px;color:#e7ffff;font-size:11px;font-weight:750}
+.upload-row button:disabled{opacity:.5}
+.upload-row #upload-progress{font-size:10px;color:#70c6c1;min-width:0;overflow-wrap:anywhere;flex:1}
+@media(max-width:420px){.param-enum,.param-switch{gap:8px;grid-template-columns:minmax(0,1fr) minmax(102px,36%)}.param-enum .segment{font-size:8px}}
+
+/* 1.3.98: mobile source ordering; only the left grip captures touch. */
+.source{position:relative;display:flex;gap:5px;min-height:57px;align-items:center;margin:5px 0;padding:5px 6px}
+.source button.name{padding:6px 2px;min-width:0;overflow-wrap:anywhere;font-size:12px}
+.source small{font-size:10px;margin-top:3px}
+.source-grip{display:grid;place-items:center;flex:0 0 43px;width:43px;height:46px;padding:0;
+  background:#1a3740;border:1px solid #46636a;border-radius:7px;color:#83cfc9;
+  font-size:27px;line-height:1;cursor:grab;touch-action:none!important;
+  user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.source-grip:active{cursor:grabbing;background:#0c6661}
+.source-delete{flex:0 0 36px;width:36px;height:44px;padding:0;background:#29353c;
+  border:1px solid #526168;border-radius:7px;color:#f1b3ac;font-size:27px;line-height:1}
+.source-delete:active{background:#6c3737}
+.source-grip:disabled,.source-delete:disabled{opacity:.28;cursor:default}
+.source .switch{min-width:45px;min-height:39px;padding:7px 6px;font-size:11px}
+.source-being-dragged{opacity:.55;border-style:dashed;border-color:#27cac2}
+.source-drop-before:before,.source-drop-after:after{content:"";position:absolute;left:0;right:0;
+  height:4px;border-radius:4px;background:#42e2d5;z-index:2;pointer-events:none}
+.source-drop-before:before{top:-5px}.source-drop-after:after{bottom:-5px}
+body.source-dragging,body.source-dragging *{user-select:none;-webkit-user-select:none}
+@media(max-width:420px){.source{gap:4px;padding:5px}.source-grip{width:41px;flex-basis:41px}
+ .source-delete{width:34px;flex-basis:34px}}
+
+/* 1.3.98: source-specific real ESP-NOW + MIC routing, folded away by default. */
+.source-trigger{flex:0 0 36px;width:36px;height:44px;padding:0;background:#21383e;
+  border:1px solid #41636a;border-radius:7px;color:#9bc0c0;font-size:20px}
+.source-trigger.active{border-color:#29d6cf;color:#55e1ce;background:#16524c}
+.source-trigger-panel{margin:-5px 0 10px;padding:11px 10px 13px;background:#10272e;
+  border:1px solid #2b5759;border-radius:0 0 9px 9px}
+.source-trigger-heading{font-size:11px;color:#55d8cf;font-weight:700;overflow-wrap:anywhere;margin-bottom:12px}
+.source-trigger-subtitle{font-size:10px;letter-spacing:.04em;color:#96b9bf;margin:8px 0}
+.source-esp-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px}
+.source-esp{min-width:0;min-height:40px;border-radius:6px;border:1px solid #42616a;
+  color:#b8d6d9;background:#20343d;font-size:12px;font-weight:700}
+.source-esp.on,.source-mic-mode.on{color:#fff;border-color:#29d2c9;background:#15665f}
+.source-esp:disabled,.source-mic-mode:disabled{opacity:.5}
+.source-mic-row{display:flex;align-items:center;justify-content:space-between;gap:8px;
+  border-top:1px solid #26434c;padding:9px 0;font-size:11px;color:#d5eff0}
+.source-mic-row:first-of-type{margin-top:10px}
+.source-mic-row .mac-switch{width:56px;height:30px}
+.source-mic-row .mac-switch-thumb{width:24px;height:24px}
+.source-mic-row .mac-switch.on .mac-switch-thumb{transform:translateX(26px)}
+.source-mic-modes{display:flex;gap:4px}
+.source-mic-mode{min-height:35px;padding:5px 10px;background:#1e373f;color:#b9d6da;
+  border:1px solid #48666d;border-radius:6px;font-size:10px;font-weight:700}
+.source-mic-threshold{display:grid;grid-template-columns:minmax(0,1fr) 105px;align-items:center}
+.source-mic-threshold label{justify-self:end;text-align:right;white-space:nowrap;font-size:10px}
+.source-mic-threshold input[type="range"]{touch-action:pan-y;margin:0}
+@media(max-width:420px){.source-trigger{width:32px;flex-basis:32px}
+ .source .switch{min-width:41px;padding:6px 4px}.source-esp-grid{gap:4px}}
+
+/* 1.3.99: audio RMS preview, projector-local edge feather and native system control. */
+.mic-meter{position:relative;width:100%;height:19px;background:#213e48;border-radius:5px;overflow:hidden;margin:8px 0 0}
+.mic-meter-fill{height:100%;width:0%;background:#22bdb5;transition:width .14s linear}
+.mic-meter-marker{position:absolute;top:0;bottom:0;width:2px;background:#ffe08c;left:20%;pointer-events:none;box-shadow:0 0 4px #ffcf6b}
+.mic-meter-caption{font-size:10px;color:#a7c2c8;display:flex;justify-content:space-between;gap:6px}
+.projector-edge-section{margin:10px 0 8px;padding:9px 1px 7px;border-top:1px solid #34505a}
+.projector-edge-header{display:flex;align-items:center;justify-content:space-between;font-size:12px;letter-spacing:.06em;color:#64d3ca}
+.projector-edge-header .mac-switch{min-width:56px;min-height:30px}
+.projector-edge-controls{margin-top:4px}
+.edge-row{display:grid;grid-template-columns:minmax(0,1fr) 78px;align-items:center;gap:9px;min-height:37px;font-size:11px;color:#c5d9db}
+.edge-row input[type=range]{width:100%;margin:0;touch-action:pan-y}
+.edge-row span{text-align:right;font-variant-numeric:tabular-nums}
+.projector-edge-controls.is-off{opacity:.4;pointer-events:none}
+.sys-stats{padding:3px 0 10px;color:#b2d9dc;font-size:12px}
+.sys-row{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid #28414b;padding:10px 0;min-height:50px;font-size:12px}
+.sys-row small{display:block;color:#8fb0b5;font-size:10px;margin-top:3px}
+.sys-row .mac-switch{flex-shrink:0;min-width:56px;min-height:30px}
+.sys-timer{align-items:flex-start;flex-wrap:wrap}
+.sys-duration{display:flex;gap:9px;align-items:center;flex:1;min-width:180px}
+.sys-duration input{flex:1;min-width:0;touch-action:pan-y}
+.sys-duration output{min-width:65px;text-align:right;color:#3bd4ce;font-variant-numeric:tabular-nums;font-size:12px}
+.sys-apply{background:#155752;border:1px solid #39aea3;color:#fff;border-radius:7px;padding:9px 12px;min-height:36px;font-size:11px;font-weight:700}
+#system-timer-apply{display:block;margin:0 0 10px auto}
+.sys-note{font-size:11px;line-height:1.4;margin-top:9px}
+
+/* 1.4.0: one equally feathered edge per projector, autocommit system timer. */
+.projector-edge-controls .edge-row{grid-template-columns:minmax(0,1fr) 82px;min-height:42px}
+.sys-timer-feedback{font-size:11px;color:#73aaa7;text-align:right;padding:2px 0 9px}
+#system-timer{touch-action:pan-y}
+
+/* MAPPING still + neutral brightness marker. */
+.mapping-still-row{display:flex;flex-direction:column;gap:4px;margin:8px 0 10px}
+.mapping-still-row.hidden{display:none}
+.mapping-still-row span{color:var(--muted);font-size:11px;text-align:center}
+.mapping-still-row span:empty{display:none}
+.param-control input[type="range"].brightness-centered{background:linear-gradient(#8aa7b1,#8aa7b1) center / 2px 13px no-repeat,linear-gradient(#294b57,#294b57) center / 100% 4px no-repeat}

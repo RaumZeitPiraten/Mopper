@@ -1,0 +1,1 @@
+MAPPER 1.3.48 DEV: BLOB Ringgruppen ERKENNUNG (3), LINIE (2), ONION (3); MODUS und FREEZE bleiben. Kamerapipeline unveraendert. Noch nicht: gemeinsame Kamera-Pipeline und getrennte Parameter pro Ebene. C++-Build nicht getestet.
