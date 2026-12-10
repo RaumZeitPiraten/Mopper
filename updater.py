@@ -40,11 +40,11 @@ def inform(message, kind='info'):
 
 
 def update_base(channel):
-    # Existing installations stay on the old server until migration is explicitly enabled.
+    # GitHub is the default; explicit legacy settings remain supported.
     if channel not in ('beta', 'stable'):
         raise ValueError('Unbekannter Kanal')
     config = ROOT / 'update_source'
-    default = config.read_text().strip() if config.is_file() else 'legacy'
+    default = config.read_text().strip() if config.is_file() else 'github'
     source = os.environ.get('MOPPER_UPDATE_SOURCE', default)
     if source == 'legacy':
         return BASE + channel + '/'

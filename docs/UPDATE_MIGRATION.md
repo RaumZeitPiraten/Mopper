@@ -1,6 +1,6 @@
 # Signed GitHub updates — migration plan
 
-Status: development only. No public release or production switch is authorized by this commit.
+Status: GitHub is the default in the integration branch. Production activation requires signed channel assets.
 
 ## Distribution contract
 
@@ -18,14 +18,13 @@ would require a separate implementation and validation.
 ## Linux migration
 
 Existing installations first need a signed legacy-server update containing the
-new updater. Default remains legacy. On a test machine only, set the persistent
+new updater. New updater defaults to GitHub unless an explicit legacy setting exists. Before distributing it, publish and verify the signed GitHub channel. To explicitly select GitHub, set the persistent
 file `~/.local/share/mapper/update_source` (or the corresponding XDG data path)
 to the single line `github` after the signed GitHub channel is published.
 The environment variable MOPPER_UPDATE_SOURCE overrides this setting.
 Set the file back to `legacy` to restore the previous source; no silent
 fallback on signature or download failure. Validate both architectures,
-tampered packages, rollback and running-session preservation before enabling
-GitHub by default in a migration release.
+tampered packages, rollback and running-session preservation before distributing the migration release.
 
 ## macOS
 

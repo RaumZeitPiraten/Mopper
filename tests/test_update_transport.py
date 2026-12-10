@@ -23,6 +23,9 @@ class TransportTests(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def test_default_and_persistent_choice(self):
+        self.assertEqual(u.update_base('beta'), u.GITHUB_BASE + 'beta/')
+        self.assertEqual(u.update_base('stable'), u.GITHUB_BASE + 'stable/')
+        (u.ROOT / 'update_source').write_text('legacy\n')
         self.assertEqual(u.update_base('beta'), u.BASE + 'beta/')
         (u.ROOT / 'update_source').write_text('github\n')
         self.assertEqual(u.update_base('beta'), u.GITHUB_BASE + 'beta/')
