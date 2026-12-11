@@ -31,7 +31,7 @@ stage="$(mktemp -d "$PWD/.mac-app.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 bundle="$stage/MOPPER.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-cp pimapper-modular ./*.py VERSION mapper-icon.png trusted_pubkey.pem "$bundle/Contents/Resources/"
+cp pimapper-modular ./*.py update-ui.sh VERSION mapper-icon.png trusted_pubkey.pem "$bundle/Contents/Resources/"
 cp -R fonts remote "$bundle/Contents/Resources/"
 mkdir -p "$bundle/Contents/Resources/modules"
 cp -R modules/MapperDemo "$bundle/Contents/Resources/modules/"

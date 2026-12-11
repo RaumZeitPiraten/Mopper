@@ -41,3 +41,7 @@ Never add it to Git or send it through chat. The GitHub publisher needs its own
 limited release-writing credential, separate from the signing key. Until a
 public distribution repository and an approved payload exist, only private
 CI artifacts should be produced.
+
+## macOS preview download
+
+The app menu now invokes mac_update.py, which expects signed beta manifests macos-intel.json and macos-arm64.json plus detached signatures and the matching bundled media ZIP. It verifies the pinned key, version, architecture, size and digest before saving a ZIP in Downloads. The user manually replaces the app; automatic replacement and rollback are not enabled. The ZIP assets and signed manifests must still be produced and published locally. OpenSSL with Ed25519 support and Python 3 are required on the Mac. No macOS channel is live yet.
