@@ -21,7 +21,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--key", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
-    p.add_argument("--publish", action="store_true", help="Create the first public beta release after explicit confirmation")
+    p.add_argument("--publish", action="store_true", help="Publish signed beta assets after explicit confirmation")
     args = p.parse_args()
     key, out = args.key.resolve(strict=True), args.output.resolve()
     if key.is_relative_to(ROOT) or out.is_relative_to(ROOT) or key.is_relative_to(out):
@@ -68,12 +68,59 @@ def main():
     print("Signed migration files:", out / "updates" / "beta")
     if args.publish:
         run("gh", "auth", "status")
-        if input(f"Publish first public beta {version} to {REPO}? Type {version}: ") != version:
+        if input(f"Publish public beta {version} to {REPO}? Type {version}: ") != version:
             print("Publication cancelled; signed files retained.")
             return
-        # First publication only. Do not overwrite an existing channel in place.
-        run("gh", "release", "create", "beta", *map(str, assets), "--repo", REPO, "--title", "MOPPER Beta " + version, "--notes", notes, "--prerelease")
-        print("GitHub beta created. Verify on a test device before uploading migration files to One.com.")
+        publish(assets, version, notes, pub, out)
+        print("GitHub beta published and downloaded assets verified.")
+
+def publish(assets, version, notes, pub, out):
+    """Update an existing beta without deleting previous versioned archives."""
+    info = json.loads(run("gh", "release", "view", "beta", "--repo", REPO,
+                          "--json", "assets,isDraft,isPrerelease",
+                          stdout=subprocess.PIPE).stdout)
+    if info["isDraft"] or not info["isPrerelease"]:
+        raise RuntimeError("Expected existing public beta prerelease")
+    names = {a["name"] for a in info["assets"]}
+    manifests = [p for p in assets if p.name.endswith(".json")]
+    signatures = [p.with_suffix(".json.sig") for p in manifests]
+    archive, = [p for p in assets if p.name.endswith(".tar.gz")]
+    if archive.name in names:
+        raise RuntimeError("Versioned archive already exists; do not overwrite a released version")
+    backup = out / "previous-beta"
+    backup.mkdir()
+    for m, sig in zip(manifests, signatures):
+        run("gh", "release", "download", "beta", "--repo", REPO,
+            "--pattern", m.name, "--pattern", sig.name, "--dir", str(backup))
+        run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub),
+            "-in", str(backup / m.name), "-sigfile", str(backup / sig.name))
+        old = json.loads((backup / m.name).read_text())
+        if old.get("channel") != "beta" or old.get("platform") != m.name.removesuffix("-universal.json") or old.get("variant") != "universal":
+            raise RuntimeError("Existing manifest metadata mismatch")
+        if tuple(map(int, old["version"].split("."))) >= tuple(map(int, version.split("."))):
+            raise RuntimeError("Release version must increase")
+        if old["archive"] not in names:
+            raise RuntimeError("Previous archive missing")
+    run("gh", "release", "upload", "beta", str(archive), "--repo", REPO)
+    try:
+        # A concurrent reader may briefly see mismatched signatures. It fails closed.
+        for m, sig in zip(manifests, signatures):
+            run("gh", "release", "upload", "beta", str(sig), str(m), "--clobber", "--repo", REPO)
+        with tempfile.TemporaryDirectory(prefix="mopper-verify-") as tmp:
+            for p in assets:
+                run("gh", "release", "download", "beta", "--repo", REPO,
+                    "--pattern", p.name, "--dir", tmp)
+                if (Path(tmp) / p.name).read_bytes() != p.read_bytes():
+                    raise RuntimeError("Published asset differs: " + p.name)
+    except Exception:
+        print("Publication interrupted; restoring previous signed manifests.", file=sys.stderr)
+        for m, sig in zip(manifests, signatures):
+            run("gh", "release", "upload", "beta", str(backup / sig.name),
+                str(backup / m.name), "--clobber", "--repo", REPO)
+        raise
+    run("gh", "release", "edit", "beta", "--repo", REPO,
+        "--title", "MOPPER Beta " + version, "--notes", notes)
+
 
 if __name__ == "__main__":
     main()

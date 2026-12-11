@@ -1,1 +1,1 @@
-GitHub-Update-Migration für Linux Universal: signierte Updates über Mopper-Releases, optional bisheriger Server. Plattformübergreifende Build-Integration. Automatische macOS-Updates noch nicht aktiviert.
+Erstes Folgeupdate direkt über GitHub. Wiederholbare signierte Beta-Veröffentlichung mit Versionsprüfung, Sicherung der vorherigen Manifeste und Download-Kontrolle. Linux-Universal-Quellpaket; keine Änderung an Mapping oder Sessions.

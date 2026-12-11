@@ -1,9 +1,7 @@
 # Local beta release tool
 
-The first migration uses a source archive, because existing Linux updaters cannot install the new binary format. It creates the exact same signed assets for GitHub and the existing web server. The private key never leaves the signing computer.
+The beta publisher signs a source archive using the existing offline key. On the trusted signing machine, run:
 
-From a trusted checkout of integration/cross-platform, with Python 3, Git, OpenSSL and authenticated GitHub CLI:
+    python3 tools/release_beta.py --key /absolute/path/to/private.pem --output ~/mopper-release-1.4.77 --publish
 
-    python3 tools/release_beta.py --key /absolute/path/to/private.pem --output ~/mopper-release-1.4.76 --publish
-
-Use a fresh output directory. Omit --publish to prepare offline only. Publication requires typing the version. The tool creates the first beta release, not an overwrite of an existing release. Review source distribution rights and the secret scan before signing. Test the GitHub assets before copying the generated updates/beta folder to the existing One.com update directory; do not overwrite stable or full/lite manifests. This migration supports universal Linux installations only. macOS automatic updating is not enabled. Later releases can use the native CI binary artifacts after compatibility testing; channel replacement needs a separate safe publishing workflow.
+Use a fresh output directory. Omit --publish for offline preparation. The existing public beta release must exist. Publication requires typing the version. The tool verifies previous signed manifests, requires an increasing version, retains previous archives, uploads the new archive first, replaces signed manifests, then downloads and compares all new assets. On a replacement error it attempts restoration from the local previous-beta backup. Do not run multiple publishers concurrently. Clients checking during manifest replacement can briefly see a signature mismatch and must retry; no unsigned update can be installed. If restoration fails, restore the backed-up manifests and signatures manually. Stable and full/lite channels are untouched. No One.com upload is needed for installations already migrated to GitHub. macOS automatic updating is not enabled. The source format remains intentional for this first follow-up test.
