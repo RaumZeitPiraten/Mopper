@@ -1,1 +1,1 @@
-macOS Beta: signierter Update-Download für Intel und Apple Silicon; App-ZIP mit experimentell gebündelten Medienbibliotheken. Installation auf dem Mac noch manuell. Linux-Updates unverändert.
+Signierte vorkompilierte Linux-Updatepakete fuer x86_64 und ARM64. Neue Updater bevorzugen passende Binaerpakete; signierte Quellpakete bleiben als kompatible Alternative erhalten.

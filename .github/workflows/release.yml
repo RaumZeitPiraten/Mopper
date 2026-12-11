@@ -80,5 +80,5 @@ jobs:
           trap 'rm -rf "$work"' EXIT
           printf '%s\n' "$SIGNING_KEY" > "$work/key.pem"
           unset SIGNING_KEY
-          printf '%s\n' "$VERSION" | python3 tools/release_beta.py --key "$work/key.pem" --output "$work/output" --mac-ci-run "$RUN_ID" --publish
+          printf '%s\n' "$VERSION" | python3 tools/release_beta.py --key "$work/key.pem" --output "$work/output" --mac-ci-run "$RUN_ID" --linux-binaries --publish
           echo "Published signed beta $VERSION" >> "$GITHUB_STEP_SUMMARY"

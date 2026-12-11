@@ -95,7 +95,7 @@ def current():
     return target,version,variant
 
 
-def manifest_info(channel):
+def manifest_info(channel, binary=False):
     if channel not in ('beta','stable'): raise ValueError('Unbekannter Kanal')
     old, installed,variant=current()
     if os.uname().sysname != 'Linux':
@@ -103,7 +103,7 @@ def manifest_info(channel):
     platform = 'linux-'+({'x86_64':'x86_64','aarch64':'aarch64','arm64':'aarch64'}.get(os.uname().machine,''))
     if platform=='linux-': raise RuntimeError('Fuer diese Architektur ist kein Updatepaket vorhanden')
     fileid=platform+'-'+variant
-    url=update_base(channel)+fileid+'.json'
+    url=update_base(channel)+fileid+('-binary' if binary else '')+'.json'
     contents=trusted_download(url,MAX_MANIFEST)
     signature=trusted_download(url+'.sig',4096)
     public_key=old/'trusted_pubkey.pem'
@@ -123,6 +123,7 @@ def manifest_info(channel):
     if kind=='sources': expected='mapper-'+version+'-'+variant+'-sources.tar.gz'
     elif kind=='binary' and variant=='universal': expected='mapper-'+version+'-universal-'+platform+'-binary.tar.gz'
     else: raise ValueError('Unbekanntes Paketformat')
+    if binary and kind!='binary': raise ValueError('Binaerformat erwartet')
     if m.get('archive')!=expected: raise ValueError('Paket und Version stimmen nicht ueberein')
     if not isinstance(m.get('sha256'),str) or not re.fullmatch('[0-9a-f]{64}',m['sha256']): raise ValueError('Fehlende Paket-Pruefsumme')
     if not isinstance(m.get('bytes'),int) or not 0<m['bytes']<MAX_ARCHIVE:raise ValueError('Ungueltige Paketgroesse')
@@ -138,6 +139,14 @@ def set_cache(version=''):
 
 def check(channel):
     m,installed,variant,url=manifest_info(channel)
+    # The source manifest stays authoritative for legacy clients and fallback.
+    if variant=='universal' and url.startswith(GITHUB_BASE) and version_tuple(m['version'])>version_tuple(installed):
+        try:
+            candidate,_,_,binary_url=manifest_info(channel, binary=True)
+            if candidate['version']==m['version'] and candidate['format']=='binary':
+                m,url=candidate,binary_url
+        except Exception:
+            pass  # An optional binary is not required for a valid signed source update.
     if version_tuple(m['version'])>version_tuple(installed):
         set_cache(m['version'])
         return m,installed,url
@@ -205,7 +214,14 @@ def install(m,url):
             raise RuntimeError('Schluesseltausch durch Update nicht erlaubt')
         CACHE.mkdir(parents=True, exist_ok=True)
         if m.get('format','sources')=='binary':
-            validate_linux_binary(stage/'pimapper-modular')
+            try:
+                validate_linux_binary(stage/'pimapper-modular')
+            except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+                # Fall back only to a separately verified source manifest of the same version.
+                source,_,_,source_url=manifest_info(m['channel'])
+                if source.get('format','sources')!='sources' or source['version']!=m['version']:
+                    raise RuntimeError('Kein passendes signiertes Quellpaket') from exc
+                return install(source,source_url)
         else:
             with (CACHE/'update.log').open('w') as log:
                 proc=subprocess.run(['bash','build.sh','--'+variant],cwd=stage,stdout=log,stderr=subprocess.STDOUT)

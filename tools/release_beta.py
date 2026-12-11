@@ -26,7 +26,10 @@ def main():
     p.add_argument("--publish", action="store_true", help="Publish signed beta assets after explicit confirmation")
     p.add_argument("--mac-ci-run", type=int, help="Download both macOS app ZIPs from a successful CI run for this exact commit")
     p.add_argument("--mac-arch", choices=("intel", "arm64"), action="append", help="Select successful Mac jobs individually (default: both)")
+    p.add_argument("--linux-binaries", action="store_true", help="Also publish signed architecture-specific Linux runtime packages; source manifests remain the default")
     args = p.parse_args()
+    if args.linux_binaries and not args.mac_ci_run:
+        p.error("--linux-binaries requires --mac-ci-run")
     if args.mac_arch and not args.mac_ci_run:
         p.error("--mac-arch requires --mac-ci-run")
     key, out = args.key.resolve(strict=True), args.output.resolve()
@@ -71,6 +74,8 @@ def main():
             run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub), "-in", str(manifest), "-sigfile", str(sig))
         if args.mac_ci_run:
             prepare_mac(stage, args.mac_ci_run, version, notes, key, pub, args.mac_arch or ("intel", "arm64"))
+        if args.linux_binaries:
+            prepare_linux(stage, args.mac_ci_run, version, notes, key, pub)
         shutil.copytree(stage, out / "updates" / "beta")
     assets = sorted((out / "updates" / "beta").iterdir())
     print("Signed migration files:", out / "updates" / "beta")
@@ -120,6 +125,44 @@ def prepare_mac(stage, run_id, version, notes, key, pub, arches):
         run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(manifest), "-out", str(sig))
         run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub), "-in", str(manifest), "-sigfile", str(sig))
 
+def prepare_linux(stage, run_id, version, notes, key, pub):
+    source = "RaumZeitPiraten/Mopper"
+    info = json.loads(run("gh", "run", "view", str(run_id), "--repo", source,
+                          "--json", "headSha,status,jobs", stdout=subprocess.PIPE).stdout)
+    head = run("git", "-C", str(ROOT), "rev-parse", "HEAD", stdout=subprocess.PIPE).stdout.decode().strip()
+    if info["headSha"] != head or info["status"] != "completed":
+        raise RuntimeError("Linux artifacts must match the exact completed build")
+    for arch, target, machine in (("x86_64", "linux-x86_64", 62), ("aarch64", "linux-arm64", 183)):
+        if not any(j["conclusion"] == "success" and (", " + target + ",") in j["name"] for j in info["jobs"]):
+            raise RuntimeError("Linux build did not succeed: " + target)
+        platform = "linux-" + arch
+        filename = f"mapper-{version}-universal-{platform}-binary.tar.gz"
+        with tempfile.TemporaryDirectory(prefix="mopper-linux-ci-") as tmp:
+            run("gh", "run", "download", str(run_id), "--repo", source,
+                "--name", "mopper-" + target + "-runtime", "--dir", tmp)
+            artifact = Path(tmp) / filename
+            data = artifact.read_bytes()
+            if not 0 < len(data) < 40 * 1024 * 1024:
+                raise RuntimeError("Linux archive too large")
+            with tarfile.open(artifact, "r:gz") as t:
+                members = t.getmembers()
+                if len(members) > 3000 or any(not (m.isfile() or m.isdir()) or m.size > 20*1024*1024 or Path(m.name).is_absolute() or ".." in Path(m.name).parts for m in members):
+                    raise RuntimeError("Invalid Linux archive")
+                for name in ("VERSION", "RELEASE_VARIANT", "trusted_pubkey.pem", "updater.py", "pimapper-modular", "launcher.sh", "update-ui.sh"):
+                    if not t.getmember(name).isfile():
+                        raise RuntimeError("Missing runtime file")
+                if t.extractfile("VERSION").read().decode().strip() != version or t.extractfile("RELEASE_VARIANT").read().strip() != b"universal" or t.extractfile("trusted_pubkey.pem").read() != pub.read_bytes():
+                    raise RuntimeError("Linux archive metadata mismatch")
+                header = t.extractfile("pimapper-modular").read(64)
+                if len(header) != 64 or header[:6] != b"\\x7fELF\\x02\\x01" or int.from_bytes(header[18:20], "little") != machine:
+                    raise RuntimeError("Linux architecture mismatch")
+            shutil.copyfile(artifact, stage / filename)
+        manifest = stage / (platform + "-universal-binary.json")
+        manifest.write_text(json.dumps(dict(version=version, channel="beta", platform=platform, variant="universal", format="binary", archive=filename, sha256=hashlib.sha256(data).hexdigest(), bytes=len(data), notes=notes), indent=2) + "\n")
+        sig = manifest.with_suffix(".json.sig")
+        run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(manifest), "-out", str(sig))
+        run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub), "-in", str(manifest), "-sigfile", str(sig))
+
 def publish(assets, version, notes, pub, out):
     """Update an existing beta without deleting previous versioned archives."""
     info = json.loads(run("gh", "release", "view", "beta", "--repo", REPO,
@@ -137,7 +180,7 @@ def publish(assets, version, notes, pub, out):
     backup.mkdir()
     backed_up = []
     for m, sig in zip(manifests, signatures):
-        if m.name not in names and sig.name not in names and m.name.startswith("macos-"):
+        if m.name not in names and sig.name not in names and (m.name.startswith("macos-") or m.name.endswith("-binary.json")):
             continue
         if m.name not in names or sig.name not in names:
             raise RuntimeError("Incomplete existing manifest pair")
@@ -146,7 +189,7 @@ def publish(assets, version, notes, pub, out):
         run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub),
             "-in", str(backup / m.name), "-sigfile", str(backup / sig.name))
         old = json.loads((backup / m.name).read_text())
-        if old.get("channel") != "beta" or old.get("platform") != m.stem.removesuffix("-universal") or (m.name.startswith("linux-") and old.get("variant") != "universal"):
+        if old.get("channel") != "beta" or old.get("platform") != m.stem.removesuffix("-binary").removesuffix("-universal") or (m.name.startswith("linux-") and old.get("variant") != "universal"):
             raise RuntimeError("Existing manifest metadata mismatch")
         if tuple(map(int, old["version"].split("."))) >= tuple(map(int, version.split("."))):
             raise RuntimeError("Release version must increase")
