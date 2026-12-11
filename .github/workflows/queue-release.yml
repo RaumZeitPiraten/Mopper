@@ -1,0 +1,55 @@
+name: Queue signed beta
+on:
+  workflow_run:
+    workflows: ["Cross-platform build"]
+    types: [completed]
+    branches: [integration/cross-platform]
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: mopper-beta-queue
+  cancel-in-progress: false
+jobs:
+  queue:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Queue only a newer version from the current integration branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          [[ "$BUILD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          head="$(gh api "repos/$GITHUB_REPOSITORY/branches/integration/cross-platform" --jq .commit.sha)"
+          if [[ "$head" != "$BUILD_SHA" ]]; then
+            echo "Skipping superseded build"
+            exit 0
+          fi
+          version="$(gh api "repos/$GITHUB_REPOSITORY/contents/VERSION?ref=$BUILD_SHA" --jq .content | base64 -d)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # The channel is public; no release secret is available to this workflow.
+          published="$(curl -fsSL --retry 2 https://api.github.com/repos/RaumZeitPiraten/Mopper-Releases/releases/tags/beta | jq -r .name)"
+          if python3 - "$version" "$published" <<'PY'
+          import re, sys
+          old = re.fullmatch(r"MOPPER Beta (\d+\.\d+\.\d+)", sys.argv[2])
+          if old is None:
+              raise SystemExit(2)
+          version = lambda s: tuple(map(int, s.split(".")))
+          raise SystemExit(0 if version(sys.argv[1]) > version(old.group(1)) else 1)
+          PY
+          then
+            gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref integration/cross-platform -f build_run="$RUN_ID" -f version="$version"
+            echo "Queued beta $version; protected environment approval is still required."
+          else
+            rc=$?
+            if [[ "$rc" == 1 ]]; then
+              echo "Version already published or older; skipping."
+            else
+              exit "$rc"
+            fi
+          fi
