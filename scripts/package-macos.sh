@@ -39,7 +39,10 @@ if [[ "$arch" == x86_64 && "${MOPPER_MAC_DEPS_PREFIX:-/opt/local}" == /opt/local
   mkdir -p "$bundle/Contents/Resources/bin"
   cat > "$bundle/Contents/Resources/bin/python3" <<'PYTHON'
 #!/bin/bash
-exec /opt/local/bin/python3.12 "$@"
+if [[ -x /opt/local/bin/python3.12 ]]; then
+    exec /opt/local/bin/python3.12 "$@"
+fi
+exec /usr/bin/python3 "$@"
 PYTHON
   chmod +x "$bundle/Contents/Resources/bin/python3"
 fi

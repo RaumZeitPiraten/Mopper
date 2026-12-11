@@ -21,3 +21,7 @@ The Publish signed beta workflow is manually dispatched on integration/cross-pla
 1.4.80: macOS DMG installation images are published alongside signed ZIP update bundles. New macOS updater can replace a writable MOPPER.app after the user saves projects and quits normally, retaining the old app next to it. Manual rollback remains available via Finder. No Apple notarization yet. Test on a real Mac before relying on this path.
 
 Linux DEBs seed the per-user updater-compatible runtime on first launch without overwriting existing installations. Subsequent in-app updates do not alter dpkg-managed files. The DEB is a bootstrap package; removing it does not delete user data or per-user releases. Built on Ubuntu 24.04; Raspberry Pi OS compatibility must be tested separately.
+
+## 1.4.81 acceptance release
+
+Linux: lock concurrent install/rollback; allow a fresh verified install after rollback without overwriting old release directories; record binary success in update.log. macOS: explicit menu rollback, restore old app if open fails, clearer OpenSSL 3 prerequisite. The macOS runtime still needs compatible Python and OpenSSL 3 for updating; bundled media alone does not guarantee these are installed. Real device acceptance remains mandatory. Apple notarization and redistribution review remain open.

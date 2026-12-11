@@ -30,6 +30,7 @@ jobs:
           python3 tests/test_update_transport.py
           python3 tests/test_update_binary.py
           python3 tests/test_release_elf.py
+          python3 tests/test_update_lifecycle.py
       - name: Confirm native architecture
         run: test "$(uname -m)" = '${{ matrix.arch }}'
       - name: Linux dependencies

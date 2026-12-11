@@ -14908,14 +14908,7 @@ static void pie_execute(Window& w, PieAction a) {
         pie_close(w);return;
     case PA_UPDATE_OPEN:
     case PA_UPDATE_ROLLBACK: {
-#ifdef __APPLE__
-        if(a==PA_UPDATE_ROLLBACK){
-            pie_close(w);
-            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION,"MOPPER · Update",
-                "Bitte die zuvor gesicherte MOPPER.app im Finder wiederherstellen.",w.sdl);
-            return;
-        }
-#endif
+
         const bool wantsRollback=(a==PA_UPDATE_ROLLBACK);
         pie_close(w);
         // GUI remains responsive: launch an independent signed update helper.

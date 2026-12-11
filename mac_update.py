@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Signed macOS update download, with manual Finder installation for first preview."""
+"""Signed macOS app update with user-controlled shutdown and rollback."""
 import hashlib
 import json
 import os
@@ -29,6 +29,14 @@ def dialog(message, question=False, label="Download"):
               '\nend run')
     return subprocess.run(["/usr/bin/osascript", "-e", script, message], capture_output=True).returncode == 0
 
+def openssl_path():
+    for path in ("/opt/homebrew/opt/openssl@3/bin/openssl", "/opt/local/bin/openssl3", "/opt/local/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl", "/usr/bin/openssl"):
+        if Path(path).is_file():
+            result = subprocess.run([path, "version"], capture_output=True, text=True)
+            if result.stdout.startswith("OpenSSL 3."):
+                return path
+    raise RuntimeError("OpenSSL 3 fehlt. Bitte OpenSSL 3 installieren oder das DMG manuell verwenden.")
+
 def check():
     arch = {"x86_64": "intel", "arm64": "arm64"}.get(platform.machine())
     if not arch:
@@ -41,7 +49,7 @@ def check():
         m, s = Path(tmp)/"manifest", Path(tmp)/"signature"
         m.write_bytes(raw)
         s.write_bytes(sig)
-        subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin",
+        subprocess.run([openssl_path(), "pkeyutl", "-verify", "-rawin", "-pubin",
                         "-inkey", str(ROOT/"trusted_pubkey.pem"), "-in", str(m), "-sigfile", str(s)], check=True, capture_output=True)
     data = json.loads(raw)
     v = data["version"]
@@ -105,7 +113,12 @@ def replace_app(app, candidate, backup):
     except BaseException:
         backup.rename(app)
         raise
-    subprocess.run(["/usr/bin/open", str(app)], check=True)
+    try:
+        subprocess.run(["/usr/bin/open", str(app)], check=True)
+    except Exception:
+        app.rename(candidate)
+        backup.rename(app)
+        raise
 
 def install_app(payload, data):
     app = app_path()
@@ -132,6 +145,20 @@ def install_app(payload, data):
 def main():
     if platform.system() != "Darwin":
         raise RuntimeError("Nur macOS")
+    if "--rollback" in sys.argv:
+        app = app_path()
+        backups = sorted(app.parent.glob("MOPPER-backup-*.app"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not backups:
+            raise RuntimeError("Keine vorherige App vorhanden")
+        previous = backups[0]
+        validate_app(previous)
+        if not dialog("Vorherige MOPPER-App wiederherstellen?", True, "Wiederherstellen"):
+            return
+        version = (ROOT/"VERSION").read_text().strip()
+        backup = app.parent/("MOPPER-backup-" + version + ".app")
+        if wait_for_exit():
+            replace_app(app, previous, backup)
+        return
     data, base = check()
     installed = (ROOT/"VERSION").read_text().strip()
     if updater.version_tuple(data["version"]) <= updater.version_tuple(installed):

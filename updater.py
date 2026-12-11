@@ -4,6 +4,7 @@ Server files are never trusted unless their Ed25519 signature verifies.
 """
 import argparse
 import hashlib
+import fcntl
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -194,6 +195,13 @@ def validate_linux_binary(path):
 
 
 def install(m,url):
+    ROOT.mkdir(parents=True,exist_ok=True)
+    with (ROOT/'update.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return _install(m,url)
+
+
+def _install(m,url):
     installed_dir,old,variant=current()
     if version_tuple(m['version'])<=version_tuple(old): raise RuntimeError('Keine neuere Version vorhanden')
     archive_url=url.rsplit('/',1)[0]+'/'+m['archive']
@@ -203,7 +211,10 @@ def install(m,url):
     releases=ROOT/'releases';releases.mkdir(parents=True,exist_ok=True)
     newname=m['version']+'-'+variant
     finaldir=releases/newname
-    if finaldir.exists():raise RuntimeError('Zielversion ist bereits vorhanden, kein Ueberschreiben')
+    if finaldir.exists():
+        # A rollback leaves the newer release on disk. Do not trust or overwrite it.
+        newname += '-retry-'+next(tempfile._get_candidate_names())
+        finaldir=releases/newname
     with tempfile.TemporaryDirectory(prefix='.stage-',dir=releases) as staging:
         stage=Path(staging)/'src'
         extract_secure(bundle,stage)
@@ -221,12 +232,16 @@ def install(m,url):
                 source,_,_,source_url=manifest_info(m['channel'])
                 if source.get('format','sources')!='sources' or source['version']!=m['version']:
                     raise RuntimeError('Kein passendes signiertes Quellpaket') from exc
-                return install(source,source_url)
+                with (CACHE/'update.log').open('w') as log:
+                    log.write('Binary incompatible; verified source fallback: '+str(exc)+'\n')
+                return _install(source,source_url)
         else:
             with (CACHE/'update.log').open('w') as log:
                 proc=subprocess.run(['bash','build.sh','--'+variant],cwd=stage,stdout=log,stderr=subprocess.STDOUT)
             if proc.returncode!=0 or not (stage/'pimapper-modular').is_file():
                 raise RuntimeError('Build fehlgeschlagen. Protokoll: '+str(CACHE/'update.log'))
+        if m.get('format','sources')=='binary':
+            (CACHE/'update.log').write_text('Verified binary installed: '+m['version']+'\n')
         stage.rename(finaldir)
     # Atomic switch: previous version remains installed and usable.
     prev=ROOT/'previous';oldtarget=os.readlink(ROOT/'current')
@@ -239,6 +254,13 @@ def install(m,url):
 
 
 def rollback():
+    ROOT.mkdir(parents=True,exist_ok=True)
+    with (ROOT/'update.lock').open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        return _rollback()
+
+
+def _rollback():
     old,version,variant=current()
     prev=ROOT/'previous'
     if not prev.is_symlink():raise RuntimeError('Keine vorherige Version vorhanden')

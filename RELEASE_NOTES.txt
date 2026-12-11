@@ -1,1 +1,1 @@
-macOS: DMG-Installationsabbilder und optionaler App-Austausch nach normalem Beenden, mit Sicherung der vorherigen App. Linux: vorkompilierte Updates mit Quellpaket-Alternative.
+Update-Abnahmetest: Linux-Installationssperre, erneute Installation nach Rollback, Protokoll fuer Binaerupdates. macOS-Rollback im Menue und Wiederherstellung bei fehlgeschlagenem Startbefehl. Keine neuen Mapping-Funktionen.
