@@ -129,6 +129,10 @@ def prepare_mac(stage, run_id, version, notes, key, pub, arches):
         run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(manifest), "-out", str(sig))
         run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub), "-in", str(manifest), "-sigfile", str(sig))
 
+def validate_elf_header(header, machine):
+    if len(header) != 64 or header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != machine:
+        raise RuntimeError("Linux architecture mismatch: expected ELF64 little-endian machine " + str(machine) + ", got " + header[:6].hex() + "/" + str(int.from_bytes(header[18:20], "little")))
+
 def prepare_linux(stage, run_id, version, notes, key, pub):
     source = "RaumZeitPiraten/Mopper"
     info = json.loads(run("gh", "run", "view", str(run_id), "--repo", source,
@@ -158,8 +162,7 @@ def prepare_linux(stage, run_id, version, notes, key, pub):
                 if t.extractfile("VERSION").read().decode().strip() != version or t.extractfile("RELEASE_VARIANT").read().strip() != b"universal" or t.extractfile("trusted_pubkey.pem").read() != pub.read_bytes():
                     raise RuntimeError("Linux archive metadata mismatch")
                 header = t.extractfile("pimapper-modular").read(64)
-                if len(header) != 64 or header[:6] != b"\\x7fELF\\x02\\x01" or int.from_bytes(header[18:20], "little") != machine:
-                    raise RuntimeError("Linux architecture mismatch")
+                validate_elf_header(header, machine)
             shutil.copyfile(artifact, stage / filename)
             deb = Path(tmp) / f"MOPPER-{version}-Linux-{'amd64' if arch == 'x86_64' else 'arm64'}.deb"
             if not deb.is_file() or not 0 < deb.stat().st_size <= 40*1024*1024:

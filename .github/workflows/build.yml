@@ -29,6 +29,7 @@ jobs:
           python3 -m py_compile updater.py mac_update.py tools/release_beta.py tools/package_linux.py scripts/bundle-macos-media.py
           python3 tests/test_update_transport.py
           python3 tests/test_update_binary.py
+          python3 tests/test_release_elf.py
       - name: Confirm native architecture
         run: test "$(uname -m)" = '${{ matrix.arch }}'
       - name: Linux dependencies
