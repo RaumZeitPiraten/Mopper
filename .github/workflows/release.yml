@@ -1,0 +1,84 @@
+name: Publish signed beta
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Successful cross-platform build run ID
+        required: true
+        type: string
+      version:
+        description: Exact VERSION to publish
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: mopper-beta-publication
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/integration/cross-platform'
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.build_run }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" > "$RUNNER_TEMP/build.json"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          r = json.loads((Path(os.environ["RUNNER_TEMP"])/"build.json").read_text())
+          assert r["head_sha"] == os.environ["GITHUB_SHA"], "Build must match selected branch HEAD"
+          assert r["head_branch"] == "integration/cross-platform"
+          assert r["event"] in ("push", "workflow_dispatch")
+          assert r["path"] == ".github/workflows/build.yml"
+          assert r["conclusion"] == "success"
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("sha=" + r["head_sha"] + "\n")
+          PY
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ steps.check.outputs.sha }}
+          persist-credentials: false
+      - env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          test "$(cat VERSION)" = "$VERSION"
+          python3 -m py_compile tools/release_beta.py
+          echo "Verified build and version $VERSION" >> "$GITHUB_STEP_SUMMARY"
+  release:
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: release
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - name: Prepare and publish signed beta
+        env:
+          GH_TOKEN: ${{ secrets.MOPPER_RELEASE_TOKEN }}
+          SIGNING_KEY: ${{ secrets.MOPPER_SIGNING_KEY }}
+          RUN_ID: ${{ inputs.build_run }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          test -n "$SIGNING_KEY"
+          umask 077
+          work="$(mktemp -d "$RUNNER_TEMP/mopper-sign.XXXXXX")"
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$work/key.pem"
+          unset SIGNING_KEY
+          printf '%s\n' "$VERSION" | python3 tools/release_beta.py --key "$work/key.pem" --output "$work/output" --mac-ci-run "$RUN_ID" --publish
+          echo "Published signed beta $VERSION" >> "$GITHUB_STEP_SUMMARY"
