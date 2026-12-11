@@ -21,7 +21,7 @@ jobs:
           - {runner: macos-15-intel, target: macos-intel, arch: x86_64}
           - {runner: macos-15, target: macos-arm64, arch: arm64}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Update preflight (Python)
@@ -40,7 +40,7 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libsdl2-dev libsdl2-image-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libglib2.0-dev libgl-dev
       - name: macOS dependencies (Homebrew ARM)
         if: matrix.target == 'macos-arm64'
-        timeout-minutes: 20
+        timeout-minutes: 45
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_UPGRADE: '1'
@@ -53,19 +53,55 @@ jobs:
           done
           echo "PKG_CONFIG_PATH=$(brew --prefix zlib)/lib/pkgconfig:$(brew --prefix libffi)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           echo "MOPPER_MAC_DEPS_PREFIX=$(brew --prefix)" >> "$GITHUB_ENV"
-      - name: Intel macOS dependencies (MacPorts)
+      - name: Prepare Intel MacPorts cache directories
         if: matrix.target == 'macos-intel'
-        timeout-minutes: 35
         run: |
           if [[ ! -x /opt/local/bin/port ]]; then
             python3 scripts/install-macports-ci.py
           fi
+          sudo mkdir -p /opt/local/var/macports/software /opt/local/var/macports/distfiles
+          sudo chmod -R a+rX /opt/local/var/macports/software /opt/local/var/macports/distfiles
+      - name: Restore Intel MacPorts package cache
+        if: matrix.target == 'macos-intel'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/mopper-macports-cache
+          key: macports-macos15-intel-v1-${{ hashFiles('.github/workflows/build.yml', 'scripts/install-macports-ci.py') }}
+      - name: Intel macOS dependencies (MacPorts)
+        if: matrix.target == 'macos-intel'
+        timeout-minutes: 90
+        run: |
+          if [[ ! -x /opt/local/bin/port ]]; then
+            python3 scripts/install-macports-ci.py
+          fi
+          cache="$RUNNER_TEMP/mopper-macports-cache"
+          for name in software distfiles; do
+            if [[ -d "$cache/$name" ]]; then
+              sudo rsync -a "$cache/$name/" "/opt/local/var/macports/$name/"
+            fi
+          done
           sudo /opt/local/bin/port -N install gstreamer1-gst-plugins-base +quartz -x11
           sudo /opt/local/bin/port -N install gstreamer1-gst-plugins-bad +quartz -x11
           sudo /opt/local/bin/port -N install gstreamer1-gst-plugins-good -x11 -gtk3
           sudo /opt/local/bin/port -N install pkgconfig libsdl2 libsdl2_image glib2 python312 openssl3
           echo /opt/local/bin >> "$GITHUB_PATH"
           echo "MOPPER_MAC_DEPS_PREFIX=/opt/local" >> "$GITHUB_ENV"
+      - name: Collect Intel MacPorts package cache
+        if: matrix.target == 'macos-intel'
+        run: |
+          cache="$RUNNER_TEMP/mopper-macports-cache"
+          mkdir -p "$cache"
+          for name in software distfiles; do
+            sudo rsync -a "/opt/local/var/macports/$name/" "$cache/$name/"
+          done
+          sudo chown -R "$(id -u):$(id -g)" "$cache"
+          chmod -R u+rwX "$cache"
+      - name: Save Intel MacPorts package cache
+        if: matrix.target == 'macos-intel'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mopper-macports-cache
+          key: macports-macos15-intel-v1-${{ hashFiles('.github/workflows/build.yml', 'scripts/install-macports-ci.py') }}
       - name: Native build
         run: bash build.sh --universal
       - name: Inspect executable
