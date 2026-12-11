@@ -108,11 +108,20 @@ jobs:
             "$R/bin/gst-inspect-1.0" "$element" >/dev/null
           done
           ditto -c -k --sequesterRsrc --keepParent MOPPER.app "dist/MOPPER-$(cat VERSION)-${{ matrix.target }}-media-experimental.zip"
+      - name: Create macOS disk image
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p "$RUNNER_TEMP/mopper-dmg"
+          ditto MOPPER.app "$RUNNER_TEMP/mopper-dmg/MOPPER.app"
+          ln -s /Applications "$RUNNER_TEMP/mopper-dmg/Applications"
+          hdiutil create -volname MOPPER -srcfolder "$RUNNER_TEMP/mopper-dmg" -format UDZO "dist/MOPPER-$(cat VERSION)-${{ matrix.target }}.dmg"
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
         with:
           name: mopper-${{ matrix.target }}-media-experimental
-          path: dist/*-media-experimental.zip
+          path: |
+            dist/*-media-experimental.zip
+            dist/*.dmg
           if-no-files-found: error
           retention-days: 7
       - name: Prepare Linux runtime package

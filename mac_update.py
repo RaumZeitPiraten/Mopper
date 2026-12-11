@@ -13,14 +13,19 @@ import urllib.request
 from urllib.parse import urlsplit
 
 import updater
+import plistlib
+import shutil
+import time
+import zipfile
+import fcntl
 
 ROOT = Path(__file__).resolve().parent
 LIMIT = 512 * 1024 * 1024
 
-def dialog(message, question=False):
+def dialog(message, question=False, label="Download"):
     script = ('on run argv\n'
               'display dialog (item 1 of argv) with title "MOPPER Update" ' +
-              ('buttons {"Abbrechen", "Download"} default button "Download" cancel button "Abbrechen"' if question else 'buttons {"OK"} default button "OK"') +
+              (('buttons {"Abbrechen", "' + label + '"} default button "' + label + '" cancel button "Abbrechen"') if question else 'buttons {"OK"} default button "OK"') +
               '\nend run')
     return subprocess.run(["/usr/bin/osascript", "-e", script, message], capture_output=True).returncode == 0
 
@@ -50,6 +55,80 @@ def check():
         raise ValueError("Ungültige Prüfsumme")
     return data, base
 
+def app_path():
+    app = ROOT.parent.parent
+    if app.name != "MOPPER.app" or ROOT.name != "Resources" or ROOT.parent.name != "Contents":
+        raise RuntimeError("Bitte MOPPER als MOPPER.app starten")
+    if not os.access(app.parent, os.W_OK):
+        raise RuntimeError("App-Ordner nicht beschreibbar. Bitte manuell installieren.")
+    return app
+
+def validate_app(app, version=None):
+    contents = app/"Contents"
+    resources = contents/"Resources"
+    meta = plistlib.loads((contents/"Info.plist").read_bytes())
+    if meta.get("CFBundleIdentifier") != "eu.ellerich.mopper":
+        raise ValueError("Falsche App")
+    if version is not None and (meta.get("CFBundleShortVersionString") != version or (resources/"VERSION").read_text().strip() != version):
+        raise ValueError("Falsche Version")
+    if (resources/"trusted_pubkey.pem").read_bytes() != (ROOT/"trusted_pubkey.pem").read_bytes():
+        raise ValueError("Schluesselwechsel nicht erlaubt")
+    minimum = meta.get("LSMinimumSystemVersion", "0")
+    def os_version(v):
+        return tuple(int(x) for x in v.split(".")) + (0,)*(3-len(v.split(".")))
+    if os_version(platform.mac_ver()[0]) < os_version(minimum):
+        raise RuntimeError("Diese App benoetigt macOS " + minimum)
+    subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], check=True, capture_output=True)
+    subprocess.run(["/usr/bin/lipo", "-verify_arch", platform.machine(), str(resources/"pimapper-modular")], check=True, capture_output=True)
+
+def wait_for_exit():
+    pid = int(os.environ.get("MAPPER_UPDATE_PARENT_PID", "0"))
+    if pid < 2:
+        raise RuntimeError("MOPPER Prozess nicht gefunden. Bitte manuell installieren.")
+    if not dialog("Bitte laufende Projekte speichern. Nach OK MOPPER normal beenden. Das Update wartet bis zu zwei Minuten und beendet MOPPER nicht zwangsweise.", True, "OK"):
+        return False
+    for _ in range(120):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(1)
+    raise RuntimeError("MOPPER wurde nicht beendet. Keine Aenderung vorgenommen.")
+
+def replace_app(app, candidate, backup):
+    # Both renames are on the same filesystem. Restore the original on failure.
+    if backup.exists() or backup.is_symlink():
+        raise RuntimeError("Sicherungsziel existiert bereits: " + str(backup))
+    app.rename(backup)
+    try:
+        candidate.rename(app)
+    except BaseException:
+        backup.rename(app)
+        raise
+    subprocess.run(["/usr/bin/open", str(app)], check=True)
+
+def install_app(payload, data):
+    app = app_path()
+    with tempfile.TemporaryDirectory(prefix=".mopper-update-", dir=app.parent) as tmp:
+        stage = Path(tmp)
+        archive = stage/"update.zip"
+        archive.write_bytes(payload)
+        # Reject absolute and traversing ZIP paths before using native ditto.
+        with zipfile.ZipFile(archive) as z:
+            for item in z.infolist():
+                p = Path(item.filename)
+                if p.is_absolute() or ".." in p.parts:
+                    raise ValueError("Unsicherer Archivpfad")
+        subprocess.run(["/usr/bin/ditto", "-x", "-k", str(archive), str(stage)], check=True)
+        candidate = stage/"MOPPER.app"
+        validate_app(candidate, data["version"])
+        old = (ROOT/"VERSION").read_text().strip()
+        backup = app.parent/("MOPPER-backup-" + old + ".app")
+        if backup.exists():
+            raise RuntimeError("Bitte vorhandene Sicherung zuerst verschieben: " + str(backup))
+        if wait_for_exit():
+            replace_app(app, candidate, backup)
+
 def main():
     if platform.system() != "Darwin":
         raise RuntimeError("Nur macOS")
@@ -67,6 +146,9 @@ def main():
     payload = updater.trusted_download(base + data["archive"], data["bytes"])
     if len(payload) != data["bytes"] or hashlib.sha256(payload).hexdigest() != data["sha256"]:
         raise ValueError("Paketprüfung fehlgeschlagen")
+    if dialog("Paket erfolgreich geprueft. Jetzt installieren? Die bisherige App bleibt als Sicherung erhalten.", True, "Installieren"):
+        install_app(payload, data)
+        return
     downloads = Path.home()/"Downloads"
     downloads.mkdir(exist_ok=True)
     target = downloads/data["archive"]
@@ -77,7 +159,11 @@ def main():
 
 if __name__ == "__main__":
     try:
-        main()
+        lockdir = Path.home()/"Library/Caches/eu.ellerich.mopper"
+        lockdir.mkdir(parents=True, exist_ok=True)
+        with (lockdir/"update.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            main()
     except Exception as exc:
         dialog("Update fehlgeschlagen: " + str(exc))
         sys.exit(1)

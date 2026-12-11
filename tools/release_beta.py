@@ -116,6 +116,10 @@ def prepare_mac(stage, run_id, version, notes, key, pub, arches):
                 for path in (resources+"mac_update.py", resources+"update-ui.sh", prefix+"MacOS/MOPPER", resources+"pimapper-modular"):
                     z.getinfo(path)
             shutil.copyfile(artifact, stage / filename)
+            dmg = Path(tmp) / f"MOPPER-{version}-{platform}.dmg"
+            if not dmg.is_file() or not 0 < dmg.stat().st_size <= 512*1024*1024:
+                raise RuntimeError("Missing or oversized macOS DMG")
+            shutil.copyfile(dmg, stage / dmg.name)
         payload = stage / filename
         with payload.open("rb") as f:
             digest = hashlib.file_digest(f, "sha256").hexdigest()
@@ -173,7 +177,7 @@ def publish(assets, version, notes, pub, out):
     names = {a["name"] for a in info["assets"]}
     manifests = [p for p in assets if p.name.endswith(".json")]
     signatures = [p.with_suffix(".json.sig") for p in manifests]
-    archives = [p for p in assets if p.name.endswith((".tar.gz", ".zip"))]
+    archives = [p for p in assets if p.name.endswith((".tar.gz", ".zip", ".dmg"))]
     if any(p.name in names for p in archives):
         raise RuntimeError("Versioned archive already exists; do not overwrite a released version")
     backup = out / "previous-beta"

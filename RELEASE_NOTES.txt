@@ -1,1 +1,1 @@
-Signierte vorkompilierte Linux-Updatepakete fuer x86_64 und ARM64. Neue Updater bevorzugen passende Binaerpakete; signierte Quellpakete bleiben als kompatible Alternative erhalten.
+macOS: DMG-Installationsabbilder und optionaler App-Austausch nach normalem Beenden, mit Sicherung der vorherigen App. Linux: vorkompilierte Updates mit Quellpaket-Alternative.
