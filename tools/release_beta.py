@@ -25,7 +25,10 @@ def main():
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--publish", action="store_true", help="Publish signed beta assets after explicit confirmation")
     p.add_argument("--mac-ci-run", type=int, help="Download both macOS app ZIPs from a successful CI run for this exact commit")
+    p.add_argument("--mac-arch", choices=("intel", "arm64"), action="append", help="Select successful Mac jobs individually (default: both)")
     args = p.parse_args()
+    if args.mac_arch and not args.mac_ci_run:
+        p.error("--mac-arch requires --mac-ci-run")
     key, out = args.key.resolve(strict=True), args.output.resolve()
     if key.is_relative_to(ROOT) or out.is_relative_to(ROOT) or key.is_relative_to(out):
         p.error("Key and output must be separate and outside the checkout")
@@ -67,7 +70,7 @@ def main():
             run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(manifest), "-out", str(sig))
             run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub), "-in", str(manifest), "-sigfile", str(sig))
         if args.mac_ci_run:
-            prepare_mac(stage, args.mac_ci_run, version, notes, key, pub)
+            prepare_mac(stage, args.mac_ci_run, version, notes, key, pub, args.mac_arch or ("intel", "arm64"))
         shutil.copytree(stage, out / "updates" / "beta")
     assets = sorted((out / "updates" / "beta").iterdir())
     print("Signed migration files:", out / "updates" / "beta")
@@ -79,15 +82,17 @@ def main():
         publish(assets, version, notes, pub, out)
         print("GitHub beta published and downloaded assets verified.")
 
-def prepare_mac(stage, run_id, version, notes, key, pub):
+def prepare_mac(stage, run_id, version, notes, key, pub, arches):
     source = "RaumZeitPiraten/Mopper"
     info = json.loads(run("gh", "run", "view", str(run_id), "--repo", source,
-                          "--json", "headSha,conclusion,status", stdout=subprocess.PIPE).stdout)
+                          "--json", "headSha,conclusion,status,jobs", stdout=subprocess.PIPE).stdout)
     head = run("git", "-C", str(ROOT), "rev-parse", "HEAD", stdout=subprocess.PIPE).stdout.decode().strip()
-    if info["headSha"] != head or info["status"] != "completed" or info["conclusion"] != "success":
-        raise RuntimeError("CI run must have succeeded for the exact checked-out commit")
-    for arch in ("intel", "arm64"):
+    if info["headSha"] != head or info["status"] != "completed":
+        raise RuntimeError("CI run must be completed for the exact checked-out commit")
+    for arch in dict.fromkeys(arches):
         platform = "macos-" + arch
+        if not any(j["conclusion"] == "success" and (", " + platform + ",") in j["name"] for j in info["jobs"]):
+            raise RuntimeError("Selected macOS job did not succeed: " + platform)
         filename = f"MOPPER-{version}-{platform}-media-experimental.zip"
         with tempfile.TemporaryDirectory(prefix="mopper-mac-ci-") as tmp:
             run("gh", "run", "download", str(run_id), "--repo", source,

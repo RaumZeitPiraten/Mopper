@@ -9,3 +9,5 @@ Use a fresh output directory. Omit --publish for offline preparation. The existi
 ## macOS preview assets
 
 Add `--mac-ci-run RUN_ID` to download both bundled macOS ZIP artifacts from a successful build of the exact checked-out commit, verify bundle metadata and pinned key, and sign their manifests locally. The first publication adds macOS manifest pairs to the existing beta. These ZIPs are ad-hoc signed experimental app bundles, not notarized DMGs; real Mac testing is required. The in-app updater downloads a verified ZIP; manual replacement is still required. Python 3.11+ is needed for the publisher. Linux updates remain source-based.
+
+For a completed CI run with one failed Mac job, select an individually successful Mac with `--mac-ci-run RUN_ID --mac-arch arm64` (or `intel`). The exact checkout and selected job success are still mandatory. Linux source release is included as before; an omitted Mac channel is left unchanged. Intel CI now experiments with MacPorts; bundled runtime and license redistribution still require review.

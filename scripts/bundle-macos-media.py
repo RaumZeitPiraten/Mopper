@@ -37,7 +37,8 @@ def main():
     plugins=resources/'runtime/gstreamer-1.0'
     bin_dir=resources/'runtime/bin'
     for d in (lib,plugins,bin_dir): d.mkdir(parents=True,exist_ok=True)
-    gst=Path(run('brew','--prefix','gstreamer').strip())
+    macports = prefix == Path('/opt/local')
+    gst = prefix if macports else Path(run('brew','--prefix','gstreamer').strip())
     queue=[(resources/'pimapper-modular',resources/'pimapper-modular')]
     originals={}
     # Include the installed GStreamer plugin set and the helper processes.
@@ -51,6 +52,9 @@ def main():
         shutil.copy2(source,dest);queue.append((source.resolve(),dest))
     if not any(plugins.iterdir()): raise RuntimeError('No GStreamer plugins found')
     scanners=list(gst.glob('libexec/**/gst-plugin-scanner'))
+    if macports:
+        scanners += list(gst.glob('lib/**/gst-plugin-scanner'))
+        scanners = list(dict.fromkeys(p.resolve() for p in scanners if p.is_file()))
     if len(scanners)!=1: raise RuntimeError('Expected exactly one GStreamer scanner')
     for source in [scanners[0],gst/'bin/gst-inspect-1.0']:
         dest=bin_dir/source.name
@@ -72,13 +76,14 @@ def main():
                 return resolved
         raise RuntimeError('Unresolved dependency: '+dep+' in '+str(source))
     # sdl2-compat uses dlopen, so SDL3 is invisible to otool -L.
-    sdl3=Path(run('brew','--prefix','sdl3').strip())/'lib/libSDL3.dylib'
-    if not sdl3.is_file():
-        raise RuntimeError('SDL3 runtime required by Homebrew sdl2-compat is missing')
-    target=lib/'libSDL3.dylib'
-    originals[target.name]=sdl3.resolve()
-    shutil.copy2(sdl3,target)
-    queue.append((sdl3.resolve(),target))
+    if not macports:
+        sdl3=Path(run('brew','--prefix','sdl3').strip())/'lib/libSDL3.dylib'
+        if not sdl3.is_file():
+            raise RuntimeError('SDL3 runtime required by Homebrew sdl2-compat is missing')
+        target=lib/'libSDL3.dylib'
+        originals[target.name]=sdl3.resolve()
+        shutil.copy2(sdl3,target)
+        queue.append((sdl3.resolve(),target))
     processed=[]
     while queue:
         source,dest=queue.pop(0)
