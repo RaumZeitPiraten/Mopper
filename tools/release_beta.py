@@ -161,6 +161,10 @@ def prepare_linux(stage, run_id, version, notes, key, pub):
                 if len(header) != 64 or header[:6] != b"\\x7fELF\\x02\\x01" or int.from_bytes(header[18:20], "little") != machine:
                     raise RuntimeError("Linux architecture mismatch")
             shutil.copyfile(artifact, stage / filename)
+            deb = Path(tmp) / f"MOPPER-{version}-Linux-{'amd64' if arch == 'x86_64' else 'arm64'}.deb"
+            if not deb.is_file() or not 0 < deb.stat().st_size <= 40*1024*1024:
+                raise RuntimeError("Missing or oversized DEB")
+            shutil.copyfile(deb, stage / deb.name)
         manifest = stage / (platform + "-universal-binary.json")
         manifest.write_text(json.dumps(dict(version=version, channel="beta", platform=platform, variant="universal", format="binary", archive=filename, sha256=hashlib.sha256(data).hexdigest(), bytes=len(data), notes=notes), indent=2) + "\n")
         sig = manifest.with_suffix(".json.sig")
@@ -177,7 +181,7 @@ def publish(assets, version, notes, pub, out):
     names = {a["name"] for a in info["assets"]}
     manifests = [p for p in assets if p.name.endswith(".json")]
     signatures = [p.with_suffix(".json.sig") for p in manifests]
-    archives = [p for p in assets if p.name.endswith((".tar.gz", ".zip", ".dmg"))]
+    archives = [p for p in assets if p.name.endswith((".tar.gz", ".zip", ".dmg", ".deb"))]
     if any(p.name in names for p in archives):
         raise RuntimeError("Versioned archive already exists; do not overwrite a released version")
     backup = out / "previous-beta"

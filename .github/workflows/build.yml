@@ -126,12 +126,17 @@ jobs:
           retention-days: 7
       - name: Prepare Linux runtime package
         if: runner.os == 'Linux'
-        run: python3 tools/package_linux.py dist
+        run: |
+          python3 tools/package_linux.py dist
+          python3 tools/package_deb.py dist/*-binary.tar.gz dist
+
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Linux'
         with:
           name: mopper-${{ matrix.target }}-runtime
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@v4
