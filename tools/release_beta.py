@@ -10,6 +10,8 @@ import re
 import shutil
 import sys
 import tarfile
+import zipfile
+import plistlib
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "RaumZeitPiraten/Mopper-Releases"
@@ -22,6 +24,7 @@ def main():
     p.add_argument("--key", required=True, type=Path)
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--publish", action="store_true", help="Publish signed beta assets after explicit confirmation")
+    p.add_argument("--mac-ci-run", type=int, help="Download both macOS app ZIPs from a successful CI run for this exact commit")
     args = p.parse_args()
     key, out = args.key.resolve(strict=True), args.output.resolve()
     if key.is_relative_to(ROOT) or out.is_relative_to(ROOT) or key.is_relative_to(out):
@@ -63,6 +66,8 @@ def main():
             sig = manifest.with_suffix(".json.sig")
             run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(manifest), "-out", str(sig))
             run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub), "-in", str(manifest), "-sigfile", str(sig))
+        if args.mac_ci_run:
+            prepare_mac(stage, args.mac_ci_run, version, notes, key, pub)
         shutil.copytree(stage, out / "updates" / "beta")
     assets = sorted((out / "updates" / "beta").iterdir())
     print("Signed migration files:", out / "updates" / "beta")
@@ -74,6 +79,42 @@ def main():
         publish(assets, version, notes, pub, out)
         print("GitHub beta published and downloaded assets verified.")
 
+def prepare_mac(stage, run_id, version, notes, key, pub):
+    source = "RaumZeitPiraten/Mopper"
+    info = json.loads(run("gh", "run", "view", str(run_id), "--repo", source,
+                          "--json", "headSha,conclusion,status", stdout=subprocess.PIPE).stdout)
+    head = run("git", "-C", str(ROOT), "rev-parse", "HEAD", stdout=subprocess.PIPE).stdout.decode().strip()
+    if info["headSha"] != head or info["status"] != "completed" or info["conclusion"] != "success":
+        raise RuntimeError("CI run must have succeeded for the exact checked-out commit")
+    for arch in ("intel", "arm64"):
+        platform = "macos-" + arch
+        filename = f"MOPPER-{version}-{platform}-media-experimental.zip"
+        with tempfile.TemporaryDirectory(prefix="mopper-mac-ci-") as tmp:
+            run("gh", "run", "download", str(run_id), "--repo", source,
+                "--name", "mopper-" + platform + "-media-experimental", "--dir", tmp)
+            artifact = Path(tmp) / filename
+            if not artifact.is_file() or not 0 < artifact.stat().st_size <= 512 * 1024 * 1024:
+                raise RuntimeError("Missing or oversized macOS artifact")
+            with zipfile.ZipFile(artifact) as z:
+                prefix = "MOPPER.app/Contents/"
+                resources = prefix + "Resources/"
+                meta = plistlib.loads(z.read(prefix + "Info.plist"))
+                if meta["CFBundleIdentifier"] != "eu.ellerich.mopper" or meta["CFBundleShortVersionString"] != version:
+                    raise RuntimeError("macOS app metadata mismatch")
+                if z.read(resources+"trusted_pubkey.pem") != pub.read_bytes() or z.read(resources+"VERSION").decode().strip() != version:
+                    raise RuntimeError("macOS app verification key or version mismatch")
+                for path in (resources+"mac_update.py", resources+"update-ui.sh", prefix+"MacOS/MOPPER", resources+"pimapper-modular"):
+                    z.getinfo(path)
+            shutil.copyfile(artifact, stage / filename)
+        payload = stage / filename
+        with payload.open("rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        manifest = stage / (platform + ".json")
+        manifest.write_text(json.dumps(dict(version=version, channel="beta", platform=platform, archive=filename, sha256=digest, bytes=payload.stat().st_size, notes=notes), indent=2) + "\n")
+        sig = manifest.with_suffix(".json.sig")
+        run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(manifest), "-out", str(sig))
+        run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub), "-in", str(manifest), "-sigfile", str(sig))
+
 def publish(assets, version, notes, pub, out):
     """Update an existing beta without deleting previous versioned archives."""
     info = json.loads(run("gh", "release", "view", "beta", "--repo", REPO,
@@ -84,24 +125,31 @@ def publish(assets, version, notes, pub, out):
     names = {a["name"] for a in info["assets"]}
     manifests = [p for p in assets if p.name.endswith(".json")]
     signatures = [p.with_suffix(".json.sig") for p in manifests]
-    archive, = [p for p in assets if p.name.endswith(".tar.gz")]
-    if archive.name in names:
+    archives = [p for p in assets if p.name.endswith((".tar.gz", ".zip"))]
+    if any(p.name in names for p in archives):
         raise RuntimeError("Versioned archive already exists; do not overwrite a released version")
     backup = out / "previous-beta"
     backup.mkdir()
+    backed_up = []
     for m, sig in zip(manifests, signatures):
+        if m.name not in names and sig.name not in names and m.name.startswith("macos-"):
+            continue
+        if m.name not in names or sig.name not in names:
+            raise RuntimeError("Incomplete existing manifest pair")
         run("gh", "release", "download", "beta", "--repo", REPO,
             "--pattern", m.name, "--pattern", sig.name, "--dir", str(backup))
         run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(pub),
             "-in", str(backup / m.name), "-sigfile", str(backup / sig.name))
         old = json.loads((backup / m.name).read_text())
-        if old.get("channel") != "beta" or old.get("platform") != m.name.removesuffix("-universal.json") or old.get("variant") != "universal":
+        if old.get("channel") != "beta" or old.get("platform") != m.stem.removesuffix("-universal") or (m.name.startswith("linux-") and old.get("variant") != "universal"):
             raise RuntimeError("Existing manifest metadata mismatch")
         if tuple(map(int, old["version"].split("."))) >= tuple(map(int, version.split("."))):
             raise RuntimeError("Release version must increase")
         if old["archive"] not in names:
             raise RuntimeError("Previous archive missing")
-    run("gh", "release", "upload", "beta", str(archive), "--repo", REPO)
+        backed_up.append((m, sig))
+    for archive in archives:
+        run("gh", "release", "upload", "beta", str(archive), "--repo", REPO)
     try:
         # A concurrent reader may briefly see mismatched signatures. It fails closed.
         for m, sig in zip(manifests, signatures):
@@ -114,9 +162,13 @@ def publish(assets, version, notes, pub, out):
                     raise RuntimeError("Published asset differs: " + p.name)
     except Exception:
         print("Publication interrupted; restoring previous signed manifests.", file=sys.stderr)
-        for m, sig in zip(manifests, signatures):
+        for m, sig in backed_up:
             run("gh", "release", "upload", "beta", str(backup / sig.name),
                 str(backup / m.name), "--clobber", "--repo", REPO)
+        for m, sig in zip(manifests, signatures):
+            if (m, sig) not in backed_up:
+                for p in (m, sig):
+                    subprocess.run(["gh", "release", "delete-asset", "beta", p.name, "--repo", REPO, "--yes"], check=False)
         raise
     run("gh", "release", "edit", "beta", "--repo", REPO,
         "--title", "MOPPER Beta " + version, "--notes", notes)

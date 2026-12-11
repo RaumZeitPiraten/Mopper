@@ -1,1 +1,1 @@
-Erstes Folgeupdate direkt über GitHub. Wiederholbare signierte Beta-Veröffentlichung mit Versionsprüfung, Sicherung der vorherigen Manifeste und Download-Kontrolle. Linux-Universal-Quellpaket; keine Änderung an Mapping oder Sessions.
+macOS Beta: signierter Update-Download für Intel und Apple Silicon; App-ZIP mit experimentell gebündelten Medienbibliotheken. Installation auf dem Mac noch manuell. Linux-Updates unverändert.
