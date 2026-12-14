@@ -22936,13 +22936,9 @@ int main(int argc, char** argv) {
                 g_videoReplies.update(assigned);
                 pending.swap(g_espTriggerQueue);
             }
-            const size_t radioCount=pending.size();
             for(const auto& e:g_fftEvents){if(e.local)pending.push_back({e.id,0,e.origin});if(e.radio)esp_send_id(e.id,e.target);}
             g_fftEvents.clear();
-            for (size_t idx=0;idx<pending.size();++idx) {
-                const EspTrig& trig=pending[idx];
-                const bool fromRadio=idx<radioCount;
-                bool reported=false;
+            for (const EspTrig& trig : pending) {
                 const int strength=trig.strength<0?trig.val1:trig.strength;
                 // Konfigurierte Module abonnieren ESP-IDs automatisch,
                 // einmal je tatsaechlicher Modul-Instanz/Share-Gruppe.
@@ -22996,13 +22992,7 @@ int main(int argc, char** argv) {
                             tl_live_restart(*lp,SDL_GetTicks());
                         } else {
                             // Einheitlich fuer Foto, Live-Kamera und Video.
-                            if(fileVideo){
-                                layer_accept_file_trigger(*lp);
-                                if(fromRadio&&!reported){
-                                    esp_send_id(trig.id,pm_meshlink::target_default,true);
-                                    reported=true;
-                                }
-                            }
+                            if(fileVideo)layer_accept_file_trigger(*lp);
                             else{layer_trigger_play(*lp,fadeDur);layer_restart_segment(*lp);}
                             fprintf(stderr, "[ESP] ID %d (val1=%d, fade=%.2fs) -> '%s'\n",
                                     trig.id, trig.val1, fileVideo?lp->fadeIn:fadeDur, lp->source.c_str());

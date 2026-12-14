@@ -3,7 +3,8 @@ from pathlib import Path
 import tempfile, subprocess
 root=Path(__file__).resolve().parents[1]
 s=(root/'pimapper-modular.cpp').read_text()
-dispatch=s[s.index('            for (size_t idx=0;idx<pending.size();++idx)'):s.index('\n        // Sanftes Frame-Pacing')].rstrip()
+dispatch=s[s.index('            for (const EspTrig& trig : pending)'):s.index('\n        // Sanftes Frame-Pacing')].rstrip()
+assert 'esp_send_id(' not in dispatch, 'ESP video playback must not transmit a reply'
 assert dispatch.endswith('}'); dispatch=dispatch.rsplit('}',1)[0]
 wait=s[s.index('static double layer_choose_loop_pause_seconds(const Layer& l){'):s.index('static bool layer_begin_loop_pause(Layer& l){')]
 end=s[s.index('static void layer_handle_end_reached(Layer& l) {'):s.index('// Laufzeit-Schutz fuer getriggerte DATEI-Clips')]
@@ -27,9 +28,6 @@ std::vector<Window*> g_windows;
 std::map<int,std::map<int,std::weak_ptr<ShaderModule>>> g_shaderModules;
 std::map<int,int> g_tlTracks;
 bool g_allPause=false,g_editMode=false;
-namespace pm_meshlink {constexpr int target_default=-1;}
-int replies=0;
-void esp_send_id(int id,int target,bool reply){assert(reply&&target==-1&&id>0);++replies;}
 struct EspTrig{int id;int val1;uint64_t origin=0;int strength=-1;bool routed=true;};
 bool tl_playable(const Layer& l){return l.pipeline&&!l.isShader;}
 bool shader_module_event(ShaderModule&,int,int){return false;}
@@ -41,11 +39,11 @@ void layer_restart_segment(Layer&){}
 bool layer_begin_loop_pause(Layer&){return false;}
 constexpr int GST_STATE_PAUSED=1,GST_STATE_PLAYING=2;
 void gst_element_set_state(GstElement*,int){}
-'''+wait+end+'\nvoid dispatch(std::vector<EspTrig> pending,size_t radioCount=256){\n'+dispatch+r'''
+'''+wait+end+'\nvoid dispatch(std::vector<EspTrig> pending){\n'+dispatch+r'''
 }
 int main(){GstElement p,q,r;Layer a,b,c,d;a.pipeline=b.pipeline=&p;c.pipeline=&q;d.pipeline=&r;d.espMask=1u<<8;Window w{{&a,&c,&d}},z{{&b}};g_windows={&w,&z};
- dispatch({{7,255,0,1,false},{7,0,0,255,true}});assert(a.starts==1&&b.starts==1&&c.starts==1&&d.starts==0&&a.fade==2);assert(replies==1);
- a.paused=true;dispatch({{7,22}});assert(a.starts==1&&b.starts==1&&c.starts==1);a.paused=false;assert(replies==1);
+ dispatch({{7,255,0,1,false},{7,0,0,255,true}});assert(a.starts==1&&b.starts==1&&c.starts==1&&d.starts==0&&a.fade==2);
+ a.paused=true;dispatch({{7,22}});assert(a.starts==1&&b.starts==1&&c.starts==1);a.paused=false;
  layer_handle_end_reached(a);assert(!a.fileTriggerActive&&!b.fileTriggerActive&&c.fileTriggerActive);dispatch({{7,1,0,1,false},{8,12}});assert(a.starts==2&&b.starts==2&&c.starts==1&&d.starts==1);
  g_editMode=true;layer_handle_end_reached(a);dispatch({{7,99,0,1,false}});assert(a.starts==3&&b.starts==3&&c.starts==1);
  // New ranges: defaults 0/0, exact delay, random ranges, cooldown, retrigger gating.
