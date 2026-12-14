@@ -328,7 +328,7 @@ const fmtTime=v=>Number(v||0).toFixed(1)+' s';
 // (especially the permanently empty page gutters) scrolls normally.
 let timelinePointer=null;
 let markerGroup=0,markerSelected=-1,markerPending=null;
-const markerLabel=target=>target===-1?'STANDARD':target===0?'EIGENES EVENT':target===1?'GLOBAL':'MOPPER '+(target-1);
+const markerLabel=target=>target===-1?'STANDARD':target===1?'GLOBAL FN0':'MOPPER FN70';
 function markerAction(s,action,index,marker){
   if(markerPending || !s.timeline?.markerRevision || state?.conversion?.busy)return;
   markerPending={group:s.selected,revision:s.timeline.markerRevision,until:performance.now()+2200};
@@ -395,7 +395,7 @@ function markerEditor(s,wrap,duration){
     const local=el('button',m.local?'on':'','LOKAL'),radio=el('button',m.radio?'on':'','ESP-NOW');
     local.type=radio.type='button';local.onclick=()=>edit({local:!m.local});radio.onclick=()=>edit({radio:!m.radio});
     const target=el('select');target.setAttribute('aria-label','ESP-NOW Ziel');
-    for(let i=-1;i<=11;i++){const o=el('option','',i===-1?'STD FN'+(t.markerDefaultFn??70):markerLabel(i));o.value=String(i);target.append(o);}
+    for(let i=-1;i<=1;i++){const o=el('option','',i===-1?'STD FN'+(t.markerDefaultFn??70):markerLabel(i));o.value=String(i);target.append(o);}
     target.value=String(m.target);target.onchange=()=>edit({target:Number(target.value)});
     const del=el('button','danger','LÖSCHEN');del.type='button';del.onclick=()=>markerAction(s,'del',markerSelected);
     form.append(id,local,radio,target,del,el('span','marker-sec',fmtTime(m.sec)));
@@ -1164,22 +1164,101 @@ for(const section of sectionResets){
   };
 }
 $('#sources-all-off').onclick=()=>{if(state?.sources.length)act({op:state.sources.some(x=>x.visible)?'allOff':'allOn'});};
-let convertPendingUntil=0;
+const fullButton=$('#remote-full');
+function paintFullscreen(){
+  const active=(document.fullscreenElement||document.webkitFullscreenElement)===document.documentElement;
+  const label=active?'Vollbild verlassen':'Vollbild einschalten';
+  fullButton.title=label;
+  fullButton.setAttribute('aria-label',label);
+  fullButton.setAttribute('aria-pressed',String(active));
+  $('#full-icon').setAttribute('d',active?
+    'M4 9h5V4m6 0v5h5M4 15h5v5m6 0v-5h5':'M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5');
+}
+fullButton.onclick=async()=>{
+  const root=document.documentElement;
+  try{
+    if((document.fullscreenElement||document.webkitFullscreenElement)===root){
+      await (document.exitFullscreen||document.webkitExitFullscreen).call(document);
+    }else{
+      const enter=root.requestFullscreen||root.webkitRequestFullscreen;
+      if(!enter)return alertText('Dieser Browser unterstützt kein Vollbild. Öffne die Remote über den Home-Bildschirm.');
+      await enter.call(root);
+    }
+  }catch(_){alertText('Vollbild im Browser nicht verfügbar');}
+  paintFullscreen();
+};
+for(const event of ['fullscreenchange','webkitfullscreenchange'])document.addEventListener(event,paintFullscreen);
+
+let convertPendingUntil=0,chosenProfile=null,lastProfile=null;
+const profileButtons=[...document.querySelectorAll('[data-profile]')];
+const updateButton=$('#update-action');
+let sendingUpdate=false;
 function paintConversion(s){
   const c=s.conversion||{},busy=!!c.busy;
-  if(busy)convertPendingUntil=0;
+  if(busy||lastProfile!==c.profile){
+    convertPendingUntil=0;
+    chosenProfile=null;
+    lastProfile=c.profile;
+  }
   const waiting=performance.now()<convertPendingUntil;
-  $('#convert-refresh').disabled=busy||waiting||uploading||!s.sources.length||!['AUTO','480P','720P'].includes(c.profile);
-  $('#convert-status').textContent=busy?'KONVERTIERE '+(c.percent||0)+' % · '+(c.message||''):waiting?'KONVERTIERUNG STARTET …':('PROFIL '+(c.profile||'—')+(c.message?' · '+c.message:''));
+  const locked=busy||waiting||uploading||['installing','restarting'].includes(s.update?.phase);
+  const target=chosenProfile||c.profile;
+  for(const button of profileButtons){
+    button.disabled=locked||!s.sources.length||!s.update;
+    button.setAttribute('aria-pressed',String(button.dataset.profile===target));
+  }
+  const apply=$('#convert-refresh');
+  apply.disabled=locked||!s.sources.length||!target||(target==='ORIGINAL'&&c.profile===target);
+  apply.textContent=target!==c.profile?'AUF '+target+' WECHSELN':'PROFIL ERNEUT ANWENDEN';
+  $('#convert-status').textContent=busy?'Konvertiere '+(c.percent||0)+' % · '+(c.message||''):
+    waiting?'Konvertierung startet …':'Aktiv · '+(c.profile||'—')+(c.message?' · '+c.message:'');
   if(!uploading)uploadButton.disabled=busy||waiting;
 }
+for(const button of profileButtons)button.onclick=()=>{
+  chosenProfile=button.dataset.profile;
+  paintConversion(state);
+};
 $('#convert-refresh').onclick=async()=>{
   if($('#convert-refresh').disabled)return;
-  if(!confirm('Aktuelles Konvertierungsprofil auf alle Quellen anwenden? Wiedergabe pausiert während der Vorbereitung. MOPPER lädt bei Bedarf eine neue Session.'))return;
-  convertPendingUntil=performance.now()+3000;paintConversion(state);
-  try{await api('POST','/api/action',{op:'convertRefresh',confirmed:true});}
+  const profile=chosenProfile||state.conversion.profile;
+  if(!confirm(profile+' auf alle Videoquellen anwenden? Die Wiedergabe pausiert während der Vorbereitung. MOPPER speichert die Session und lädt bei Bedarf eine neue.'))return;
+  convertPendingUntil=performance.now()+3000;
+  paintConversion(state);
+  try{await api('POST','/api/action',{op:'convertRefresh',profile,confirmed:true});}
   catch(e){convertPendingUntil=0;alertText(e.message);}
 };
+
+function paintUpdate(s){
+  const u=s.update||{};
+  const messages={
+    idle:'Signierte Beta',checking:'Suche nach neuer Version …',
+    current:'Version '+u.version+' ist aktuell',available:'Version '+u.version+' verfügbar',
+    installing:'Lade und prüfe Paket · '+u.version,installed:'Version '+u.version+' installiert',
+    restarting:'MOPPER startet neu …',error:u.message
+  };
+  $('#update-status').textContent=messages[u.phase]||'Update am Rechner erforderlich';
+  const notes=$('#update-notes');
+  notes.hidden=!u.notes;
+  if(notes.textContent!==(u.notes||''))notes.textContent=u.notes||'';
+  updateButton.textContent=u.phase==='available'?'INSTALLIEREN':u.phase==='installed'?'MOPPER NEU STARTEN':'PRÜFEN';
+  updateButton.disabled=!s.update||sendingUpdate||s.conversion?.busy||uploading||
+    ['checking','installing','restarting'].includes(u.phase);
+}
+updateButton.onclick=async()=>{
+  if(updateButton.disabled)return;
+  const u=state.update;
+  const action=u.phase==='available'?'install':u.phase==='installed'?'restart':'check';
+  if(action==='install'&&!confirm('MOPPER '+u.version+' installieren? '+
+    (u.mac?'Nach der Prüfung speichert MOPPER die Session und startet neu.':'Du entscheidest anschließend, wann MOPPER neu startet.')))return;
+  if(action==='restart'&&!confirm('Aktuelle Session speichern und MOPPER mit Version '+u.version+' neu starten?'))return;
+  sendingUpdate=true;
+  paintUpdate(state);
+  try{
+    await api('POST','/api/action',{op:'update',action,version:u.version,confirmed:action!=='check'});
+  }catch(e){alertText(e.message);}
+  finally{sendingUpdate=false;}
+};
+
 // Remote keyboard capture: discrete application commands, never key-down state.
 const keyboardButton=$('#keyboard-toggle'),keyboardHelp=$('#keyboard-help');
 let keyboardEnabled=false,keyboardBusy=false,keyboardQueue=[],keyboardRepeatAt=-Infinity;
@@ -1257,10 +1336,15 @@ document.addEventListener('keydown',e=>{
 },true);
 async function poll(){
   try{const s=await api('GET','/api/state');if(!s.sources)throw new Error(s.error||'Keine Daten');
+    if(state?.version && s.version && state.version!==s.version){
+      location.reload();
+      return;
+    }
     state=s;
     const fps=$('#global-fps'),rate=Math.round(Number(s.fps)||0);
     fps.textContent=s.conversion?.busy?'— FPS':rate+' FPS';fps.classList.toggle('low',rate>0&&rate<25);
     paintConversion(s);
+    paintUpdate(s);
     if(markerPending && (markerPending.group!==s.selected||markerPending.revision!==s.timeline?.markerRevision||performance.now()>markerPending.until)){
       if(markerPending.group===s.selected&&markerPending.revision===s.timeline?.markerRevision)alertText('Marker nicht geändert · bitte erneut versuchen');
       markerPending=null;lastTimelineSig='';
@@ -1282,7 +1366,7 @@ async function poll(){
     syncTimelineClock(s.timeline);
     if(padPointer===null&&rotPointer===null&&sizePointer===null)renderTransform(s);
     if(!focused && JSON.stringify(s.controls)!==window.lastControlsSig){window.lastControlsSig=JSON.stringify(s.controls);renderParams(s);}
-  }catch(e){$('#global-fps').textContent='— FPS';$('#convert-refresh').disabled=true;timelineClock=null;connection.textContent='● '+(e.message==='Failed to fetch'?'OFFLINE':e.message);
+  }catch(e){$('#global-fps').textContent='— FPS';$('#convert-refresh').disabled=true;updateButton.disabled=true;for(const button of profileButtons)button.disabled=true;timelineClock=null;connection.textContent='● '+(e.message==='Failed to fetch'?'OFFLINE':e.message);
     connection.title='Keine Verbindung zum MOPPER-Rechner. WLAN/Hotspot und REMOTE in MOPPER prüfen.';
     $('#sources-all-off').disabled=true;$('#flashlight-mode').disabled=true;stopMotion();for(const section of sectionResets)$('#reset-'+section).disabled=true;
     connection.classList.remove('ok');paintKeyboard();$('#all-pause').disabled=true;modeButton.disabled=true;$('#system-reboot-button').disabled=true;$('#system-shutdown-button').disabled=true;$('#projector-test-pattern').disabled=true;$('#system-save').disabled=true;}
@@ -1352,8 +1436,9 @@ function paintSystem(s){
     timerOutput.textContent=timerLabel(Number(s.shutdownMinutes||0));
   }
   $('#system-save').disabled=false;
-  $('#system-reboot-button').disabled=powerSending;
-  $('#system-shutdown-button').disabled=powerSending;
+  const powerLocked=powerSending||['installing','restarting'].includes(s.update?.phase);
+  $('#system-reboot-button').disabled=powerLocked;
+  $('#system-shutdown-button').disabled=powerLocked;
   const powerFeedback=$('#system-power-feedback');
   if(powerPending){
     if(Number(s.powerRevision)>powerPending.revision && s.powerMessage){
@@ -1527,7 +1612,7 @@ window.addEventListener('online',()=>{if(token&&!document.hidden)realtime?.start
  full.onclick=async()=>{if(card.classList.contains('preview-full'))return leaveFull();
   if(!Number(quality.value)){quality.value='2';reset();}
   orientationSession++;orientationOverride=null;orientationRequested=null;showMenu(false);card.classList.add('preview-full');syncOrientation();document.body.classList.add('preview-open');full.textContent='×';tap=null;
-  if(card.requestFullscreen)try{await card.requestFullscreen();syncOrientation();}catch(_){}
+  if(!document.fullscreenElement&&card.requestFullscreen)try{await card.requestFullscreen();syncOrientation();}catch(_){}
  };
  document.addEventListener('fullscreenchange',()=>{if(!document.fullscreenElement)exitFull();else if(document.fullscreenElement===card)syncOrientation();});
  document.addEventListener('keydown',e=>{if(e.key==='Escape'&&card.classList.contains('preview-full')){if(!menu.hidden){e.preventDefault();showMenu(false);menuToggle.focus();}else leaveFull();}});

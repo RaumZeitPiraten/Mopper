@@ -26,11 +26,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Update preflight (Python)
         run: |
-          python3 -m py_compile updater.py mac_update.py tools/release_beta.py tools/package_linux.py scripts/bundle-macos-media.py
+          python3 -m py_compile remote_control.py remote_updates.py updater.py mac_update.py tools/release_beta.py tools/package_linux.py scripts/bundle-macos-media.py
           python3 tests/test_update_transport.py
           python3 tests/test_update_binary.py
           python3 tests/test_release_elf.py
           python3 tests/test_update_lifecycle.py
+          python3 tests/test_remote_updates.py
       - name: Confirm native architecture
         run: test "$(uname -m)" = '${{ matrix.arch }}'
       - name: Linux dependencies
@@ -117,6 +118,7 @@ jobs:
           python3 tests/test_video_id_only.py
           python3 tests/test_video_pause_routing.py
           node tests/test_remote_timeline_client.js
+          node tests/test_remote_system.js
           g++ -std=c++17 -I. tests/test_system_power.cpp -o /tmp/mopper-power-test
           /tmp/mopper-power-test
       - name: Prepare macOS development app

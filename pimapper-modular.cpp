@@ -1756,6 +1756,8 @@ static uint64_t g_remoteImportRevision=0;
 static std::string g_remoteImportMessage;
 static std::string g_remotePowerRequest,g_remotePowerMessage;
 static uint64_t g_remotePowerRevision=0;
+static uint32_t g_remoteSaveRequest=0;
+static bool g_remoteSaveOk=false;
 static std::vector<std::string> g_remoteImportQueue;
 static std::map<std::string,std::string> g_remoteImportResults;
 static uint32_t g_remoteLastImport=0;
@@ -9781,7 +9783,8 @@ static void remote_reset_source(Layer& chosen,const std::string& section){
     save_state(g_statePath,true);
 }
 static double timeline_duration(const Layer& l);
-static void remote_conversion_start();
+static void remote_conversion_start(const std::string& profile);
+static bool remote_save_project();
 static void remote_keyboard_command(std::istream& in);
 static bool remote_conversion_busy();
 static std::string remote_conversion_json();
@@ -9790,7 +9793,13 @@ static void remote_command(const std::string& cmd){
     std::string verb;uint64_t group=0;
     if(!(iss>>verb>>group) || !group)return;
     if(verb=="KEY" && group==1){remote_keyboard_command(iss);return;}
-    if(verb=="CVR" && group==1){std::string extra;if(!(iss>>extra))remote_conversion_start();return;}
+    if(verb=="CVR" && group==1){
+        std::string profile, extra;
+        if(!(iss>>profile))profile=pm_active_conversion_label();
+        else if(iss>>extra)return;
+        remote_conversion_start(profile);
+        return;
+    }
     if(verb=="LGA"||verb=="PGB"||verb=="PGM"){remote_preview_command(verb,group,iss);return;}
     if(verb=="PRV" && group==1){
         int mode=-1;uint32_t target=0;std::string extra;
@@ -9864,8 +9873,16 @@ static void remote_command(const std::string& cmd){
         return;
     }
     if(verb=="SSV" && group==1){
-        std::string extra;if((iss>>extra)||g_statePath.empty())return;
-        save_state(g_statePath,true);return;
+        std::string extra;
+        uint32_t request=0;
+        if(iss>>request){
+            if(!request || (iss>>extra))return;
+            g_remoteSaveRequest=request;
+            g_remoteSaveOk=remote_save_project();
+        }else if(iss.eof()&&!g_statePath.empty()){
+            save_state(g_statePath,true);
+        }
+        return;
     }
     if(verb=="MOD" && group==1){
         std::string mode,extra;
@@ -10289,6 +10306,8 @@ static std::string remote_status_json(){
        <<",\"editMode\":"<<(g_editMode?"true":"false")
        <<",\"testPattern\":"<<(g_testPattern?"true":"false")
        <<",\"powerMessage\":"<<pm_remote::json_escape(g_remotePowerMessage)
+       <<",\"saveRequest\":"<<g_remoteSaveRequest
+       <<",\"saveOk\":"<<(g_remoteSaveOk?"true":"false")
        <<",\"powerRevision\":"<<g_remotePowerRevision
        <<",\"importRevision\":"<<g_remoteImportRevision
        <<",\"importMessage\":"<<pm_remote::json_escape(g_remoteImportMessage)
@@ -13676,6 +13695,14 @@ static bool pm_session_save_project(Window& w){
     }
     return true;
 }
+static bool remote_save_project(){
+    Window* w=g_editor?g_editor:(g_windows.empty()?nullptr:g_windows.front());
+    if(!w || g_statePath.empty() || !g_remoteImportQueue.empty() || g_replacement.media)return false;
+    g_remoteConversionQuiet=true;
+    const bool saved=pm_session_save_project(*w);
+    g_remoteConversionQuiet=false;
+    return saved;
+}
 // The GTK chooser and migration run as a child process. Never block SDL
 // on fgets/pclose/system while a desktop dialog is waiting for input.
 struct PMProjectDialog {
@@ -14181,14 +14208,18 @@ static std::string remote_conversion_json(){
        <<pm_remote::json_escape(remote_conversion_busy()?g_mediaJob.phase:g_mediaDoneNotice)<<"}";
     return out.str();
 }
-static void remote_conversion_start(){
+static void remote_conversion_start(const std::string& profile){
     if(remote_conversion_busy())return;
     if(!g_remoteImportQueue.empty()||g_replacement.media||!g_sessionEnabled||!pm_project::ready(g_sessionManager.project_root)){g_mediaDoneNotice="Import/Session nicht bereit";return;}
-    const auto profile=pm_active_conversion_action();
-    if(profile==PA_MEDIA_ORIGINAL)return;
+    const char* mode=nullptr;
+    if(profile=="AUTO")mode="auto";
+    else if(profile=="480P")mode="480";
+    else if(profile=="720P")mode="720";
+    else if(profile=="ORIGINAL")mode="original";
+    else return;
     Window* w=g_editor?g_editor:(g_windows.empty()?nullptr:g_windows.front());
     if(!w)return;
-    const char* mode=profile==PA_MEDIA_AUTO?"auto":profile==PA_MEDIA_480?"480":"720";
+    g_mediaDoneNotice.clear();
     g_remoteConversionQuiet=true;
     bool started=pm_prepare_media_session(*w,mode,"",true);
     g_remoteConversionQuiet=false;

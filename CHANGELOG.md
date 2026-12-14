@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.83
+
+- Add fullscreen for the entire browser remote. Move keyboard shortcuts and media conversion to SYSTEM.
+- Select the active conversion profile remotely and confirm signed updates from the paired browser. Check session saving before restart.
+- Align remote timeline targets with shared FN70 and global FN0.
+
 ## 1.4.82
 
 - Use FN70 across MOPPER devices and reserve FN71 for video ID discovery and assignment. Playback sends no presence reply.

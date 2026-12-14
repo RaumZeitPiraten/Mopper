@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Signed macOS app update with user-controlled shutdown and rollback."""
+import signal
 import hashlib
 import json
 import os
@@ -89,11 +90,16 @@ def validate_app(app, version=None):
     subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(app)], check=True, capture_output=True)
     subprocess.run(["/usr/bin/lipo", "-verify_arch", platform.machine(), str(resources/"pimapper-modular")], check=True, capture_output=True)
 
-def wait_for_exit():
+def wait_for_exit(remote=False):
     pid = int(os.environ.get("MAPPER_UPDATE_PARENT_PID", "0"))
     if pid < 2:
         raise RuntimeError("MOPPER Prozess nicht gefunden. Bitte manuell installieren.")
-    if not dialog("Bitte laufende Projekte speichern. Nach OK MOPPER normal beenden. Das Update wartet bis zu zwei Minuten und beendet MOPPER nicht zwangsweise.", True, "OK"):
+    if remote:
+        print("READY", flush=True)
+        if sys.stdin.readline().strip() != "INSTALL":
+            return False
+        os.kill(pid, signal.SIGTERM)
+    elif not dialog("Bitte laufende Projekte speichern. Nach OK MOPPER normal beenden. Das Update wartet bis zu zwei Minuten und beendet MOPPER nicht zwangsweise.", True, "OK"):
         return False
     for _ in range(120):
         try:
@@ -120,7 +126,7 @@ def replace_app(app, candidate, backup):
         backup.rename(app)
         raise
 
-def install_app(payload, data):
+def install_app(payload, data, remote=False):
     app = app_path()
     with tempfile.TemporaryDirectory(prefix=".mopper-update-", dir=app.parent) as tmp:
         stage = Path(tmp)
@@ -139,7 +145,7 @@ def install_app(payload, data):
         backup = app.parent/("MOPPER-backup-" + old + ".app")
         if backup.exists():
             raise RuntimeError("Bitte vorhandene Sicherung zuerst verschieben: " + str(backup))
-        if wait_for_exit():
+        if wait_for_exit(remote):
             replace_app(app, candidate, backup)
 
 def main():
@@ -161,6 +167,10 @@ def main():
         return
     data, base = check()
     installed = (ROOT/"VERSION").read_text().strip()
+    remote = "--remote-install" in sys.argv
+    if remote and (sys.argv[1:] != ["--remote-install", data["version"], data["sha256"]]
+                   or updater.version_tuple(data["version"]) <= updater.version_tuple(installed)):
+        raise ValueError("Mac-Version hat sich geändert. Bitte erneut prüfen.")
     if updater.version_tuple(data["version"]) <= updater.version_tuple(installed):
         if "--check" not in sys.argv:
             dialog("MOPPER " + installed + " ist bereits aktuell.")
@@ -168,13 +178,13 @@ def main():
     if "--check" in sys.argv:
         print("Verfügbar:", data["version"])
         return
-    if not dialog("MOPPER " + data["version"] + " verfügbar. Signiertes App-Paket herunterladen? Die laufende App bleibt unverändert.", True):
+    if not remote and not dialog("MOPPER " + data["version"] + " verfügbar. Signiertes App-Paket herunterladen? Die laufende App bleibt unverändert.", True):
         return
     payload = updater.trusted_download(base + data["archive"], data["bytes"])
     if len(payload) != data["bytes"] or hashlib.sha256(payload).hexdigest() != data["sha256"]:
         raise ValueError("Paketprüfung fehlgeschlagen")
-    if dialog("Paket erfolgreich geprueft. Jetzt installieren? Die bisherige App bleibt als Sicherung erhalten.", True, "Installieren"):
-        install_app(payload, data)
+    if remote or dialog("Paket erfolgreich geprueft. Jetzt installieren? Die bisherige App bleibt als Sicherung erhalten.", True, "Installieren"):
+        install_app(payload, data, remote=remote)
         return
     downloads = Path.home()/"Downloads"
     downloads.mkdir(exist_ok=True)
@@ -192,5 +202,13 @@ if __name__ == "__main__":
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             main()
     except Exception as exc:
-        dialog("Update fehlgeschlagen: " + str(exc))
+        if "--remote-install" in sys.argv:
+            print("Update fehlgeschlagen: " + str(exc), file=sys.stderr, flush=True)
+            if not sys.stdout.closed:
+                try:
+                    print(str(exc), flush=True)
+                except BrokenPipeError:
+                    pass
+        else:
+            dialog("Update fehlgeschlagen: " + str(exc))
         sys.exit(1)

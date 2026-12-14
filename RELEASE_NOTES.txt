@@ -1,5 +1,7 @@
-MOPPER 1.4.82 für Linux, Raspberry Pi und macOS
+MOPPER 1.4.83 · Fernbedienung
 
-Alle MOPPER verwenden für gemeinsame Trigger FN70. Bisherige Einzelziele in FFT- und Timeline-Markern werden beim Laden auf MOPPER umgestellt. GLOBAL FN0 bleibt verfügbar.
+Vollbild für die gesamte Remote über das Symbol neben der FPS-Anzeige. Tastatur und Tastenkürzel findest du unter SYSTEM.
 
-FN71 meldet eine vergebene Video-ID bei syncALL, bei einer passenden Einzelabfrage und beim Zuweisen der ID. Das Abspielen sendet keine Rückmeldung. Für den gemeinsamen Betrieb bitte alle MOPPER im Mesh aktualisieren, da ältere Versionen FN71 als Trigger behandeln können.
+Unter SYSTEM kannst du das Konvertierungsprofil wählen und auf alle Videoquellen anwenden. Updates lassen sich am Handy prüfen und bestätigen. Vor dem Neustart speichert MOPPER die Session. Auf macOS umfasst die Installation den Neustart.
+
+Die Zeitleiste bietet die aktuellen Ziele STANDARD, MOPPER FN70 und GLOBAL FN0 an.

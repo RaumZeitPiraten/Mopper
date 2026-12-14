@@ -54,11 +54,13 @@ with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_INET,socket.SOC
         # Test exact dispatch parity and error handling.
         cases=[({'op':'allOff'},b'AOF 1'),({'op':'allOn'},b'AON 1'),({'op':'lightMove','a':.01,'b':-.02},b'LGT 1 0.01000000 -0.02000000'),({'op':'transform','id':42,'mode':'move','a':.01,'b':-.02},b'TRF 42 move 0.01000000 -0.02000000'),({'op':'resetSection','id':42,'section':'params'},b'RST 42 params'),({'op':'lightAt','id':7,'a':.25,'b':.5},b'LGA 7 0.25000000 0.50000000'),({'op':'previewBegin','id':7,'nonce':123,'a':.25,'b':.5},b'PGB 7 123 0.25000000 0.50000000'),({'op':'previewGesture','id':7,'nonce':123,'count':2,'points':[0,0,1,1,.1,.2,.3,.4]},b'PGM 7 123 2 0.00000000 0.00000000 1.00000000 1.00000000 0.10000000 0.20000000 0.30000000 0.40000000')]
         cases.extend([
-            ({'op':'timelineMarker','id':42,'revision':'123','action':'add','index':-1,'marker':{'id':7,'sec':2.5,'local':True,'radio':True,'target':4}},b'TLM 42 123 add -1 7 2.500000000 1 1 4'),
+            ({'op':'timelineMarker','id':42,'revision':'123','action':'add','index':-1,'marker':{'id':7,'sec':2.5,'local':True,'radio':True,'target':0}},b'TLM 42 123 add -1 7 2.500000000 1 1 0'),
             ({'op':'timelineMarker','id':42,'revision':'456','action':'del','index':0},b'TLM 42 456 del 0'),
             ({'op':'timelineWait','id':42,'kind':'before','min':0.3,'max':5},b'TWT 42 before 0.3 5'),
             ({'op':'timelineWait','id':42,'kind':'after','min':8.2,'max':19.4},b'TWT 42 after 8.2 19.4'),
             ({'op':'convertRefresh','confirmed':True},b'CVR 1'),
+            ({'op':'convertRefresh','confirmed':True,'profile':'720P'},b'CVR 1 720P'),
+            ({'op':'convertRefresh','confirmed':True,'profile':'ORIGINAL'},b'CVR 1 ORIGINAL'),
             ({'op':'key','key':'space','shift':False,'ctrl':False},b'KEY 1 space 0 0 0'),
             ({'op':'key','key':'left','shift':True,'ctrl':False,'output':123},b'KEY 1 left 1 0 123'),
             ({'op':'key','key':'z','shift':True,'ctrl':True},b'KEY 1 z 1 1 0')])
@@ -74,6 +76,9 @@ with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_INET,socket.SOC
             {'op':'timelineWait','id':42,'kind':'after','min':9,'max':8},
             {'op':'timelineWait','id':42,'kind':'after','min':0,'max':120.1},
             {'op':'timelineWait','id':42,'kind':'before','min':False,'max':1},
+            {'op':'convertRefresh','confirmed':True,'profile':'extra'},
+            {'op':'convertRefresh','profile':'480P'},
+            {'op':'update','action':'untrusted'},
             {'op':'key','key':'escape','shift':False,'ctrl':False},
             {'op':'key','key':'x\nPWR 1 shutdown','shift':False,'ctrl':False},
             {'op':'key','key':'x','shift':0,'ctrl':False},

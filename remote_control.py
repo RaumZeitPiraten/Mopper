@@ -183,10 +183,17 @@ def main():
     base_port=args.port
     if not 1 <= args.control_port < 65536:
         raise SystemExit('Ungültiger lokaler Kontrollport')
+    from remote_updates import RemoteUpdates
     status_path = Path(args.status)
     destination = ('127.0.0.1', args.control_port)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     controller = threading.Lock()
+
+    def save_before_restart(request):
+        with controller:
+            sock.sendto(f'SSV 1 {request}'.encode('ascii'), destination)
+
+    updates = RemoteUpdates(args.parent, status_path, save_before_restart)
     upload_lock = threading.Lock()
     upload_dir = args.upload_dir
     mdns_host = None
@@ -350,6 +357,7 @@ def main():
                 data = status_path.read_bytes()
                 if len(data) > 100_000: raise ValueError('too large')
                 state = json.loads(data)
+                state["update"] = updates.snapshot()
                 if hub.mdns_host: state['remoteHost'] = f'{hub.mdns_host}:{args.port}'
                 return self.send_bytes(json.dumps(state).encode())
             except (OSError, ValueError):
@@ -601,6 +609,10 @@ def main():
                 if not isinstance(data, dict): raise ValueError('object required')
                 op = data.get('op', '')
                 group = int(data.get('id', 0))
+                if op == 'update':
+                    return updates.request(data)
+                if op in ('convertRefresh', 'systemPower') and updates.snapshot()['phase'] in ('installing','restarting'):
+                    return 409, {'error': 'Update läuft'}
                 if op == 'allPause':
                     enabled=data.get('enabled')
                     if type(enabled) is not bool: raise ValueError('all pause')
@@ -671,7 +683,10 @@ def main():
                     message=f'SDT 1 {minutes}'
                 elif op == 'convertRefresh':
                     if data.get('confirmed') is not True: raise ValueError('conversion confirmation')
-                    message='CVR 1'
+                    profile = data.get('profile')
+                    if profile is not None and profile not in ('AUTO','480P','720P','ORIGINAL'):
+                        raise ValueError('conversion profile')
+                    message = 'CVR 1' if profile is None else 'CVR 1 ' + profile
                 elif op == 'saveSession':
                     message='SSV 1'
                 elif op == 'mode':
@@ -763,7 +778,7 @@ def main():
                         if not isinstance(marker,dict): raise ValueError('marker')
                         number=marker.get('id');target=marker.get('target');sec=marker.get('sec')
                         local=marker.get('local');radio=marker.get('radio')
-                        if type(number) is not int or not 1<=number<=30 or type(target) is not int or not -1<=target<=11 or type(sec) not in (int,float) or not 0<=sec<=86400 or type(local) is not bool or type(radio) is not bool: raise ValueError('marker fields')
+                        if type(number) is not int or not 1<=number<=30 or type(target) is not int or not -1<=target<=1 or type(sec) not in (int,float) or not 0<=sec<=86400 or type(local) is not bool or type(radio) is not bool: raise ValueError('marker fields')
                         message+=f' {number} {sec:.9f} {int(local)} {int(radio)} {target}'
                 elif op == 'timelineWait':
                     kind=data.get('kind');lo=data.get('min');hi=data.get('max')
