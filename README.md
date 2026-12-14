@@ -2,7 +2,24 @@
 
 Projection mapping and interactive media software by RaumZeitPiraten.
 
-**Development status:** Linux Universal Beta 1.4.75. The cross-platform integration branch combines the Linux baseline with macOS support from the separate 1.4.27 port; native build validation is pending. A unified 1.5.0 release has not yet been built or validated.
+[![Published beta](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fapi.github.com%2Frepos%2FRaumZeitPiraten%2FMopper-Releases%2Freleases%2Ftags%2Fbeta&query=%24.name&label=Release&color=16876e)](https://github.com/RaumZeitPiraten/Mopper-Releases/releases/tag/beta)
+
+[Download the current beta](https://github.com/RaumZeitPiraten/Mopper-Releases/releases/tag/beta) · [Source version](VERSION) · [Builds](https://github.com/RaumZeitPiraten/Mopper/actions/workflows/build.yml) · [Changelog](CHANGELOG.md)
+
+The badge tracks the published beta. The source version can be ahead of the downloads.
+
+## Installation and updates
+
+| Platform | Download |
+| --- | --- |
+| Ubuntu / Debian on Intel or AMD | Linux x86-64 package |
+| Raspberry Pi with a 64-bit OS | Linux ARM64 package |
+| Mac with Apple Silicon | `macos-arm64.dmg` |
+| Mac with Intel processor | `macos-intel.dmg` |
+
+Choose the files matching the version in the release title. Older archives may remain available. On macOS, copy MOPPER.app from the disk image to a writable Applications folder. Keep a backup of your current app. Older Mac builds without an update channel require this manual step once.
+
+Use **SYSTEM → UPDATE** to check for signed beta updates. The Mac updater requires Python 3 and OpenSSL 3. **SYSTEM → ZURÜCK** restores a previous installation when a backup exists.
 
 ## Features
 
@@ -14,56 +31,18 @@ Projection mapping and interactive media software by RaumZeitPiraten.
 - Media proxy conversion for lower-powered systems.
 - Extensible plugin interface; optional plugins are distributed separately.
 
-## Platform status
+## ESP-NOW
 
-| Platform | Status |
-| --- | --- |
-| Linux x86-64 | Current development baseline |
-| Raspberry Pi ARM64 | Current development baseline |
-| macOS Intel | Port exists on `port/macos`; integration in progress |
-| macOS Apple Silicon | Port exists on `port/macos`; integration in progress |
-| Windows | Future work |
-
-Native builds and hardware tests are required before declaring the unified release stable.
-
-## Linux installation
-
-On supported Ubuntu/Debian-based systems, from a clean release archive:
-
-```bash
-bash install.sh
-```
-
-The installer checks dependencies and compiles locally. For development builds:
-
-```bash
-bash build.sh --universal
-```
-
-The current build script uses C++17, SDL2, SDL2_image, GStreamer, OpenGL and GLib/GIO. See the script for dependency details. The existing installation uses the internal `mapper` data paths for compatibility. Linux updates remain signed and available through SYSTEM → UPDATE.
-
-## macOS (integration preview)
-
-See [build instructions](docs/BUILD.md) and [integration status](docs/INTEGRATION.md). The CI workflow builds four native architectures, but its binaries are not standalone distribution packages.
+All MOPPER devices share FN70. FN71 reports an assigned video ID on syncALL, a matching individual query or a new ID assignment. Playback does not send FN71. Keep older devices that interpret FN71 as a trigger off the mesh until updated.
 
 ## Remote control
 
-Enable REMOTE, open the QR code and connect a browser on the same local network. The hub discovers other instances; pair each separately. Use the IP address if local hostname resolution fails. Remote access is intended for trusted local networks.
+Open REMOTE and scan the QR code on a device on the same trusted network. Use the IP address if local hostnames do not resolve. Pair each instance separately.
 
 ## Development
 
-- `main`: Linux baseline.
-- `archive/linux-1.4.27`: original shared baseline.
-- `port/macos`: macOS port.
-- `integration/cross-platform`: integration work.
+The [build workflow](.github/workflows/build.yml) compiles the shared source for all four targets. Feature branches run builds without publishing. A successful build on `integration/cross-platform` can queue a newer beta for the protected release job. Check the [release page](https://github.com/RaumZeitPiraten/Mopper-Releases/releases/tag/beta) for publication.
 
-Read [AGENTS.md](AGENTS.md) before changing code. Use feature branches and review changes across platforms. Tests are in `tests/`; full native builds and real GPU/projector tests are still necessary.
+For local Linux builds with the dependencies installed, run `bash build.sh --universal`. See [build instructions](docs/BUILD.md) and [contributor notes](AGENTS.md). Test on real projectors and audio hardware before a show.
 
-## Documentation
-
-- [Changelog](CHANGELOG.md)
-- [Historical release notes](docs/history/README.md)
-- [Mesh protocol draft](ParaSights_meshMOPPER_Protokollentwurf_v0.1.md)
-- [Plugin controls](PLUGIN_CONTROLS.md)
-
-Private plugins, sessions, credentials and private signing keys must not be committed or included in public releases. The bundled public verification key is not secret. The main application's distribution license still needs to be agreed before public release; third-party license files remain applicable.
+Private plugins, sessions, credentials and signing keys must stay out of public packages. Third-party licenses apply to their respective components.

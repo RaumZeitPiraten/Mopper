@@ -1,9 +1,10 @@
 # Changelog
 
-## Unreleased — cross-platform integration
+## 1.4.82
 
-- Repository documentation and historical release notes reorganized. No runtime changes in this cleanup.
-- macOS source port merged; four-platform native build workflow added. Build and hardware validation remain pending.
+- Use FN70 across MOPPER devices and reserve FN71 for video ID discovery and assignment. Playback sends no presence reply.
+- Remove instance routing from system settings and migrate old directed marker targets to shared MOPPER events.
+- Combine Linux and macOS release preparation and add a fallback for the published version lookup.
 
 ## 1.4.75 — Linux Universal Beta
 
