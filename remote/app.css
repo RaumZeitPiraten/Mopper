@@ -430,3 +430,45 @@ header{padding-block:8px;min-height:58px}
   #keyboard-toggle{padding-inline:5px}
   .profile-options button{font-size:10px}
 }
+
+/* Keep the scroll gutters beside touch surfaces. Use their space for navigation. */
+.tabs{grid-template-columns:repeat(4,minmax(0,1fr))}
+.tabs .tab.warning{background:#56232e;border-color:#ff7885;color:#ffdee1}
+.tabs .tab.warning.active{background:#842b3c;color:white;box-shadow:inset 0 -3px #ffabb2}
+.runbar{display:grid;grid-template-columns:1fr auto auto 42px 42px;gap:6px}
+.runbar button{min-height:42px}
+.runbar .history{display:grid;place-items:center;padding:0;background:#20343e;border-color:#41606a;color:var(--accent)}
+.history svg{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.runbar .history:disabled{opacity:.42;color:#b1c6ce}
+#performance,#esp .card{font-size:12px;line-height:1.55;overflow-wrap:anywhere}
+#performance{padding-bottom:14px}
+#advice-summary,#esp-port{color:#abc6ce}
+.advice{margin-top:9px;padding:4px 10px;background:#0b1c24;border-left:3px solid var(--accent)}
+.advice b{display:block;color:var(--accent);font-size:10px;letter-spacing:.08em}
+.advice.warning{border-color:#ff7885}
+.advice.warning b,#esp-errors,.esp-event.error,#esp .danger,#performance .danger{color:#ff929d}
+#esp-link{font-size:16px;font-weight:700}
+#esp-link.ready,.esp-event.rx b,.esp-pair small{color:var(--accent)}
+#esp .muted{margin-bottom:0;font-size:12px}
+.esp-pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px;margin:12px 0}
+.esp-pair>div{border:1px solid var(--border);border-radius:8px;padding:10px;background:#0b1c24;white-space:pre-line}
+.esp-pair strong{display:block;font-size:24px;line-height:1.5}
+.esp-pair small{font-weight:750}
+.esp-pair>div+div small,.esp-event:not(.rx):not(.error) b{color:#9acbff}
+#esp{font-variant-numeric:tabular-nums}
+.esp-event{display:grid;align-items:center;grid-template-columns:2em 1.4fr 1fr auto;gap:5px;padding:9px 0}
+.esp-event+.esp-event{border-top:1px solid var(--border)}
+.esp-event small{color:#b1c6ce;white-space:nowrap}
+@media(max-width:599px){
+  .tabs,.runbar{margin-inline:calc(10px - clamp(38px,9.5vw,52px))}
+  .tab{font-size:clamp(9px,2.55vw,11px);letter-spacing:0;padding:2px 0;min-height:42px}
+  .runbar{grid-template-columns:1fr 1fr 42px 42px;padding:6px;gap:5px}
+  .runbar #mode-label{grid-column:1/-1}
+  .runbar button{padding-inline:1px;font-size:clamp(10px,2.75vw,12px)}
+  .esp-pair>div{padding:7px}
+}
+@media(max-width:370px){
+  .esp-event,.esp-pair{font-size:11px}
+  .esp-event{gap:3px}
+  .esp-pair small{font-size:9px}
+}

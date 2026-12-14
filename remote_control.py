@@ -617,6 +617,10 @@ def main():
                     enabled=data.get('enabled')
                     if type(enabled) is not bool: raise ValueError('all pause')
                     message=f'ALP 1 {int(enabled)}'
+                elif op == 'history':
+                    action=data.get('action')
+                    if action not in ('undo','redo'):raise ValueError('history')
+                    message=f'HST 1 {action}'
                 elif op == 'key':
                     key=data.get('key');shift=data.get('shift');ctrl=data.get('ctrl');output=data.get('output',0)
                     keys={'space','x','e','tab','left','right','up','down','0','1','2','3','4','5','6','7','8','9','v','r','k','g','z','m','t','s','c','b','f','n','h','return','pageup','pagedown','plus','minus','equals','comma','period','lbracket','rbracket','f3','f4','f5','f7','f8','f9','f10','f11'}
@@ -873,6 +877,10 @@ def main():
                     message = f'{"IMG" if op == "image" else "SET"} {group} {name} {value:.7g}'
                 else:
                     raise ValueError('invalid op')
+                if message.startswith(('TRF ', 'OCP ', 'OWP ')) and 'gesture' in data:
+                    gesture=data['gesture']
+                    if type(gesture) is not int or not 1<=gesture<2**32:raise ValueError('gesture')
+                    message+=f' {gesture}'
                 if len(message) > 500:raise ValueError('too long')
             except (ValueError, TypeError, KeyError, OverflowError):
                 return 400, {'error':'ungueltiger Befehl'}

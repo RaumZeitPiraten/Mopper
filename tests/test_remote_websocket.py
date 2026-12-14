@@ -58,6 +58,11 @@ with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_INET,socket.SOC
             ({'op':'timelineMarker','id':42,'revision':'456','action':'del','index':0},b'TLM 42 456 del 0'),
             ({'op':'timelineWait','id':42,'kind':'before','min':0.3,'max':5},b'TWT 42 before 0.3 5'),
             ({'op':'timelineWait','id':42,'kind':'after','min':8.2,'max':19.4},b'TWT 42 after 8.2 19.4'),
+            ({'op':'history','action':'undo'},b'HST 1 undo'),
+            ({'op':'history','action':'redo'},b'HST 1 redo'),
+            ({'op':'transform','mode':'move','a':.01,'b':0,'id':42,'gesture':4294967295},b'TRF 42 move 0.01000000 0.00000000 4294967295'),
+            ({'op':'projector','id':7,'action':'crop','crop':[0,0,1,1],'gesture':5},b'OCP 7 0.0000000 0.0000000 1.0000000 1.0000000 5'),
+            ({'op':'projector','id':7,'action':'warp','corner':1,'x':1,'y':0,'gesture':6},b'OWP 7 1 1.0000000 0.0000000 6'),
             ({'op':'convertRefresh','confirmed':True},b'CVR 1'),
             ({'op':'convertRefresh','confirmed':True,'profile':'720P'},b'CVR 1 720P'),
             ({'op':'convertRefresh','confirmed':True,'profile':'ORIGINAL'},b'CVR 1 ORIGINAL'),
@@ -67,6 +72,8 @@ with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_INET,socket.SOC
         for rid,(payload,expected) in enumerate(cases,1):
             c.json({'type':'action','rid':rid,'action':payload});assert c.result()=={'type':'result','rid':rid,'status':200,'ok':True};assert ctrl.recv(1024)==expected
             assert http_action(port,token,payload)==(200,{'ok':True});assert ctrl.recv(1024)==expected
+        # Pace validation batches within the production socket burst budget.
+        time.sleep(.2)
         c.json({'type':'action','rid':20,'action':{'op':'systemPower','action':'shutdown'}});assert c.result()['status']==400
         c.json({'type':'action','rid':21,'action':{'op':'lightMove','a':2,'b':0}});assert c.result()['status']==400
         for bad in [{'op':'lightAt','id':7,'a':2,'b':0},{'op':'previewBegin','id':7,'nonce':-1,'a':0,'b':0},{'op':'previewGesture','id':7,'nonce':1,'count':2,'points':[0]*7},{'op':'previewGesture','id':7,'nonce':1,'count':1,'points':[0]*7+['nan']}]:
@@ -79,6 +86,9 @@ with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_INET,socket.SOC
             {'op':'convertRefresh','confirmed':True,'profile':'extra'},
             {'op':'convertRefresh','profile':'480P'},
             {'op':'update','action':'untrusted'},
+            {'op':'history','action':'undo now'},
+            {'op':'transform','id':42,'mode':'move','a':.01,'b':0,'gesture':True},
+            {'op':'transform','id':42,'mode':'move','a':.01,'b':0,'gesture':4294967296},
             {'op':'key','key':'escape','shift':False,'ctrl':False},
             {'op':'key','key':'x\nPWR 1 shutdown','shift':False,'ctrl':False},
             {'op':'key','key':'x','shift':0,'ctrl':False},

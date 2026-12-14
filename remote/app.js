@@ -656,7 +656,7 @@ function motionTick(){
   const rate=flashlight?[0,.30,.85][speed]:[0,.13,.42][speed];
   const limit=flashlight?.04:.03, step=Math.min(limit,rate*dt);
   padBusy=true;
-  const command=flashlight?{op:'lightMove',a:vx*step,b:vy*step}:{op:'transform',id:state.selected,mode:'move',a:vx*step,b:vy*step};
+  const command=flashlight?{op:'lightMove',a:vx*step,b:vy*step}:{op:'transform',id:state.selected,gesture:padGesture,mode:'move',a:vx*step,b:vy*step};
   api('POST','/api/action',command)
     .catch(e=>{alertText(e.message);stopMotion()}).finally(()=>{padBusy=false});
 }
@@ -668,10 +668,12 @@ function padPosition(e){
   padAxis={x,y};
   $('#joystick-knob').style.transform=`translate(calc(-50% + ${x*radius}px),calc(-50% + ${y*radius}px))`;
 }
+const mappingGesture=()=>(Math.random()*4294967294>>>0)+1;
+let padGesture,rotGesture,sizeGesture;
 const pad=$('#joystick');
 pad.addEventListener('pointerdown',e=>{
   if(!padAllowed()||padPointer!==null)return;
-  e.preventDefault();padPointer=e.pointerId;focused=true;pad.setPointerCapture(e.pointerId);
+  e.preventDefault();padPointer=e.pointerId;padGesture=mappingGesture();focused=true;pad.setPointerCapture(e.pointerId);
   padPosition(e);padLast=performance.now()-motionInterval();motionTick();padTimer=setInterval(motionTick,motionPeriod);
 });
 pad.addEventListener('pointermove',e=>{if(e.pointerId===padPointer){e.preventDefault();padPosition(e)}});
@@ -695,7 +697,7 @@ function rotationTick(){
   const speed=motionRates[padSpeed]??1;
   const multiplier=[.25,1,1.6][speed];
   rotBusy=true;
-  api('POST','/api/action',{op:'transform',id:state.selected,mode:'shape',a:delta*multiplier,b:0})
+  api('POST','/api/action',{op:'transform',id:state.selected,gesture:rotGesture,mode:'shape',a:delta*multiplier,b:0})
     .catch(e=>{alertText(e.message);stopMotion()}).finally(()=>{rotBusy=false});
 }
 function dialPosition(e){
@@ -711,7 +713,7 @@ function dialPosition(e){
 const ring=$('#rotation-track');
 ring.addEventListener('pointerdown',e=>{
   if(flashlight||!motionAllowed()||rotPointer!==null)return;
-  e.preventDefault();rotPointer=e.pointerId;focused=true;ring.setPointerCapture(e.pointerId);
+  e.preventDefault();rotPointer=e.pointerId;rotGesture=mappingGesture();focused=true;ring.setPointerCapture(e.pointerId);
   rotLast=dialAngle(e);rotSentAt=-Infinity;dialVisual(rotLast);rotTimer=setInterval(rotationTick,motionPeriod);
 });
 ring.addEventListener('pointermove',e=>{if(e.pointerId===rotPointer){e.preventDefault();dialPosition(e)}});
@@ -732,7 +734,7 @@ function sizeTick(){
   const speed=motionRates[padSpeed]??1,rate=flashlight?[0,.8,2.1][speed]:[0,.22,.65][speed];
   const step=v*Math.min(flashlight?.12:.03,rate*dt);
   sizeBusy=true;
-  const command=flashlight?{op:'lightSize',a:step}:{op:'transform',id:state.selected,mode:'shape',a:0,b:step};
+  const command=flashlight?{op:'lightSize',a:step}:{op:'transform',id:state.selected,gesture:sizeGesture,mode:'shape',a:0,b:step};
   api('POST','/api/action',command)
     .catch(e=>{alertText(e.message);stopMotion()}).finally(()=>{sizeBusy=false});
 }
@@ -742,7 +744,7 @@ const sizeTrack=$('#size-track');
 document.addEventListener('touchmove',e=>{if(sizePointer!==null)e.preventDefault();},{passive:false});
 sizeTrack.addEventListener('pointerdown',e=>{
   if(!padAllowed()||sizePointer!==null)return;
-  e.preventDefault();sizePointer=e.pointerId;focused=true;sizeTrack.setPointerCapture(e.pointerId);
+  e.preventDefault();sizePointer=e.pointerId;sizeGesture=mappingGesture();focused=true;sizeTrack.setPointerCapture(e.pointerId);
   sizePosition(e);sizeLast=performance.now()-motionInterval();sizeTick();sizeTimer=setInterval(sizeTick,motionPeriod);
 });
 sizeTrack.addEventListener('pointermove',e=>{if(e.pointerId===sizePointer){e.preventDefault();sizePosition(e)}});
@@ -1018,7 +1020,7 @@ projectorStage.addEventListener('pointerdown',e=>{
   if(projectorSelected!==p.id){projectorSelected=p.id;paintProjectors();return}
   if(p.locked)return;
   e.preventDefault();focused=true;
-  projectorPointer={id:e.pointerId,output:p.id,kind:hit.dataset.kind,corner:Number(hit.dataset.corner||0),
+  projectorPointer={id:e.pointerId,gesture:mappingGesture(),output:p.id,kind:hit.dataset.kind,corner:Number(hit.dataset.corner||0),
     startX:e.clientX,startY:e.clientY,crop:[...p.crop],warp:p.warp.map(x=>[...x])};
   projectorStage.setPointerCapture(e.pointerId);
 });
@@ -1032,7 +1034,7 @@ projectorStage.addEventListener('pointermove',e=>{
     const old=d.crop,w=old[2]-old[0],h=old[3]-old[1];
     const u=Math.max(-1,Math.min(2-w,old[0]+dx)),v=Math.max(-1,Math.min(2-h,old[1]+dy));
     p.crop=[u,v,u+w,v+h];
-    queueProjector({op:'projector',id:p.id,action:'crop',crop:p.crop});
+    queueProjector({op:'projector',id:p.id,gesture:d.gesture,action:'crop',crop:p.crop});
   }else if(d.kind==='crop-corner'){
     let [u0,v0,u1,v1]=d.crop;
     if(d.corner===0||d.corner===3)u0=Math.min(u1-.015,Math.max(-1,u0+dx));
@@ -1040,14 +1042,14 @@ projectorStage.addEventListener('pointermove',e=>{
     if(d.corner===0||d.corner===1)v0=Math.min(v1-.015,Math.max(-1,v0+dy));
     else v1=Math.max(v0+.015,Math.min(2,v1+dy));
     p.crop=[u0,v0,u1,v1];
-    queueProjector({op:'projector',id:p.id,action:'crop',crop:p.crop});
+    queueProjector({op:'projector',id:p.id,gesture:d.gesture,action:'crop',crop:p.crop});
   }else if(d.kind==='warp-corner'){
     const x=d.warp[d.corner][0]+dx/(info.spanX/info.width);
     const y=d.warp[d.corner][1]+dy/(info.spanY/info.height);
     const w=d.warp.map(x=>[...x]);w[d.corner]=[Math.max(-.5,Math.min(1.5,x)),Math.max(-.5,Math.min(1.5,y))];
     if(!projectorConvex(w))return;
     p.warp=w;
-    queueProjector({op:'projector',id:p.id,action:'warp',corner:d.corner,x:w[d.corner][0],y:w[d.corner][1]});
+    queueProjector({op:'projector',id:p.id,gesture:d.gesture,action:'warp',corner:d.corner,x:w[d.corner][0],y:w[d.corner][1]});
   }
   paintProjectors();
 });
@@ -1088,6 +1090,74 @@ $('#projector-lock').onclick=()=>{
 // 1.3.97: Global RUN/EDIT switch and file transfer to the MOPPER host.
 let pendingMode=false,uploading=false;
 const modeButton=$('#mode-toggle'), modeLabel=$('#mode-label');
+// Mapping history and read-only device diagnostics.
+const historyButtons=[$('#undo'),$('#redo')];
+for(const button of historyButtons)button.onclick=()=>{
+  if(button.disabled||projectorPointer||projectorBusy||projectorPending||padBusy||rotBusy||sizeBusy||
+     padPointer!==null||rotPointer!==null||sizePointer!==null)return;
+  historyButtons.forEach(b=>b.disabled=true);
+  act({op:'history',action:button.id});
+};
+function eventAge(ms){
+  const sec=Math.floor(ms/1000);
+  return sec<1?'jetzt':sec<60?sec+' s':sec<3600?Math.floor(sec/60)+' min':
+    sec<86400?Math.floor(sec/3600)+' h':Math.floor(sec/86400)+' d';
+}
+function eventLabel(e){
+  return 'ID '+e.id+(e.fn>=0?' · FN'+e.fn:'');
+}
+function eventDetail(e){
+  return e.kind==='rx'?'Wert '+e.value:({usb:'USB',queued:'Eingereiht',pending:'Wartet',error:'Fehler'})[e.kind];
+}
+function paintEsp(esp){
+  const link=$('#esp-link');
+  link.textContent=!esp?'Kein Gerätestatus':esp.ready?'USB bereit':esp.connected?'USB verbunden · warte auf Bridge':'USB getrennt';
+  link.classList.toggle('ready',!!esp?.ready);
+  $('#esp-protocol').textContent=!esp?'':esp.legacy?'LEGACY':'meshLINK';
+  $('#esp-port').textContent=esp?.port||'';
+  for(const key of ['rx','tx']){
+    const e=key==='rx'?esp?.lastRx:esp?.lastTx;
+    $('#esp-'+key).textContent=esp?.[key]??'—';
+    const last=$('#esp-last-'+key);
+    last.textContent=e?eventLabel(e)+'\n'+eventDetail(e)+' · '+eventAge(e.ageMs):'—';
+    last.classList.toggle('danger',e?.kind==='error');
+  }
+  $('#esp-errors').textContent=esp?.errors?'Sendefehler · '+esp.errors:'';
+  const events=$('#esp-events');
+  if(!esp?.recent?.length){events.textContent=esp?'Noch keine Pakete':'Kein Gerätestatus';return;}
+  events.replaceChildren(...esp.recent.map(e=>{
+    const row=el('div','esp-event '+e.kind);
+    row.append(el('b','',e.kind==='rx'?'RX':'TX'),el('span','',eventLabel(e)),
+               el('span','',eventDetail(e)),el('small','',eventAge(e.ageMs)));
+    return row;
+  }));
+}
+function paintDiagnostics(s){
+  for(const b of historyButtons)b.disabled=!s?.history?.[b.id]||!!s.conversion?.busy;
+  paintEsp(s?.esp);
+  const a=s?.advice,sig=JSON.stringify(a)||'-';
+  if(sig===paintDiagnostics.signature)return;
+  paintDiagnostics.signature=sig;
+  const tab=$('.tab[data-tab="system"]'),warn=!!a?.warnings;
+  tab.classList.toggle('warning',warn);
+  $('#system-badge').hidden=!warn;
+  tab.setAttribute('aria-label',warn?'System mit Leistungswarnungen':'System');
+  const summary=$('#advice-summary'),list=$('#advice-list');
+  summary.classList.toggle('danger',warn);
+  const count=a?a.total-a.warnings:0;
+  summary.textContent=!a?'Keine Leistungsdaten':!a.total?'Keine aktuellen Hinweise':[
+    warn?a.warnings+(a.warnings===1?' Warnung':' Warnungen'):'',
+    count?count+(count===1?' Empfehlung':' Empfehlungen'):''
+  ].filter(Boolean).join(' · ');
+  list.replaceChildren();
+  for(const item of a?.items||[]){
+    const row=el('div',item.warning?'advice warning':'advice');
+    row.append(el('b','',item.warning?'WARNUNG':'EMPFEHLUNG'),el('strong','',item.name),
+               el('div','',item.detail.replace('QUALITAET','QUALITÄT').replace('PRUEFEN','PRÜFEN')));
+    list.append(row);
+  }
+  if(a && a.total>a.items.length)list.append(el('small','muted','Weitere Hinweise · '+(a.total-a.items.length)));
+}
 function paintMode(s){
   const editing=!!s.editMode;
   modeLabel.textContent=editing?'MODUS · EDIT':'RUN · STEALTH EDIT';
@@ -1355,6 +1425,7 @@ async function poll(){
     for(const section of sectionResets)$('#reset-'+section).disabled=!s.selected || (section==='transform' && (!s.transform?.available || s.transform.locked));
     paintMode(s);
     paintSystem(s);
+    paintDiagnostics(s);
     if(!sourceDrag && sourceSig(s)!==lastSig){lastSig=sourceSig(s);renderSources(s);}
     if(openTriggerId)paintMicMeter(s.micLevel);
     if(!projectorPointer)renderProjectors(s);
@@ -1366,7 +1437,7 @@ async function poll(){
     syncTimelineClock(s.timeline);
     if(padPointer===null&&rotPointer===null&&sizePointer===null)renderTransform(s);
     if(!focused && JSON.stringify(s.controls)!==window.lastControlsSig){window.lastControlsSig=JSON.stringify(s.controls);renderParams(s);}
-  }catch(e){$('#global-fps').textContent='— FPS';$('#convert-refresh').disabled=true;updateButton.disabled=true;for(const button of profileButtons)button.disabled=true;timelineClock=null;connection.textContent='● '+(e.message==='Failed to fetch'?'OFFLINE':e.message);
+  }catch(e){paintDiagnostics(null);$('#global-fps').textContent='— FPS';$('#convert-refresh').disabled=true;updateButton.disabled=true;for(const button of profileButtons)button.disabled=true;timelineClock=null;connection.textContent='● '+(e.message==='Failed to fetch'?'OFFLINE':e.message);
     connection.title='Keine Verbindung zum MOPPER-Rechner. WLAN/Hotspot und REMOTE in MOPPER prüfen.';
     $('#sources-all-off').disabled=true;$('#flashlight-mode').disabled=true;stopMotion();for(const section of sectionResets)$('#reset-'+section).disabled=true;
     connection.classList.remove('ok');paintKeyboard();$('#all-pause').disabled=true;modeButton.disabled=true;$('#system-reboot-button').disabled=true;$('#system-shutdown-button').disabled=true;$('#projector-test-pattern').disabled=true;$('#system-save').disabled=true;}

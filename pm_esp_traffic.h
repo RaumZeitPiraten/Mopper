@@ -10,9 +10,10 @@ struct Traffic {
     uint64_t rx=0,tx=0,errors=0;
     unsigned next=0,count=0;
     std::array<Event,5> rows{};
-    Event lastRx{},lastTx{}; // Independent of the bounded history. ID 0 = no event yet.
-    void add(Kind kind,int id,int value,uint32_t tick,int function=-1){
-        if(id<1||id>30)return;
+    Event lastRx{},lastTx{}; // Independent of the bounded history. Check rx for presence, since syncALL uses ID 0.
+    void add(Kind kind,int id,int value,uint32_t tick,int function=-1,bool allPackets=false){
+        if(kind==Kind::Rx && allPackets){if(id<0||id>255)return;}
+        else if(id<1||id>30)return;
         (kind==Kind::Rx?lastRx:lastTx)={kind,id,value,tick,function};
         if(kind==Kind::Rx)++rx;else if(kind==Kind::TxQueued||kind==Kind::TxUsb)++tx;else if(kind==Kind::TxError)++errors;
         if(kind==Kind::TxQueued || kind==Kind::TxUsb || kind==Kind::TxError){

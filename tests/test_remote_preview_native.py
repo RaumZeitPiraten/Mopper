@@ -43,6 +43,8 @@ static bool canvas_media_screen_to_uv(Window&,float x,float y,Vec2& p){p={x/1000
 static bool canvas_media_screen_corners(Window&,const Layer& l,Vec2 p[4]){for(int i=0;i<4;i++)p[i]={l.canvasCorners[i].x*1000,l.canvasCorners[i].y*1000};return true;}
 static void canvas_media_propagate_group(Layer&){}
 static void canvas_media_refresh_all_local(){}
+static uint32_t lastCapture=0;
+static void remote_capture_layout(uint32_t nonce){lastCapture=nonce;}
 static Layer* remote_find_source(uint64_t id){return id==1?&a:id==2?&b:nullptr;}
 static bool renderable_editor_layer(const Window&,const Layer*){return true;}
 '''
@@ -54,6 +56,7 @@ int main(){
  run("LGA","nan .5");assert(g_remoteLightX==.75);
  run("PGB","123 .2 .2");assert(g_remoteSelectedGroup==2&&tool.timelineTarget==&b);
  run("PGM","123 1 .2 .2 .2 .2 .3 .25 .3 .25");
+ assert(lastCapture==123);
  assert(std::abs(b.canvasCorners[0].x-.2)<1e-5&&std::abs(b.canvasCorners[0].y-.15)<1e-5&&b.userMoved);
  run("PGM","123 2 .3 .25 .4 .25 .35 .15 .35 .35");assert(std::abs(b.canvasCorners[1].y-b.canvasCorners[0].y-.4)<1e-5);
  b.canvasLocked=true;run("PGB","124 .2 .2");assert(g_remoteSelectedGroup==1);

@@ -70,6 +70,10 @@ int main(){
     expect(pm_meshlink::encode(7,71));
     send(31,0);
     expect(pm_meshlink::encode(7,71)+pm_meshlink::encode(12,71));
+    {std::lock_guard<std::mutex> l(g_espMtx);
+        assert(g_remoteTraffic.rx==6 && g_remoteTraffic.lastRx.id==0 && g_remoteTraffic.lastRx.function==31);
+        assert(g_remoteTraffic.lastTx.function==71 && g_espTraffic.rx==1 && g_espTriggerQueue.size()==1);
+    }
     esp_send_id(9,pm_meshlink::target_default,true);
     expect(pm_meshlink::encode(9,71));
     auto r=g_meshRouting;r.global=false;r.mic=false;assert(esp_save_routing(r));

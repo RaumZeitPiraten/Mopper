@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.84
+
+- Add a read-only ESP-NOW tab to the remote with serial connection status, RX/TX counters, errors and recent events including discovery packets.
+- Share mapping undo and redo with the desktop and group remote movement, crop, warp and stream edits by gesture.
+- Show media advice under SYSTEM in EDIT and RUN. Flag the tab in red for warnings only.
+
 ## 1.4.83
 
 - Add fullscreen for the entire browser remote. Move keyboard shortcuts and media conversion to SYSTEM.

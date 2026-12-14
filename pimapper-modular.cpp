@@ -1974,6 +1974,14 @@ static std::atomic<bool> g_serialConnected{false};
 struct EspTx {int id;int function;};
 static std::vector<EspTx> g_espTx;
 static pm_esp::Traffic g_espTraffic;
+// Under g_espMtx. Remote observes all parsed frames, including discovery.
+// The desktop HUD and playback keep their existing RX filters.
+static pm_esp::Traffic g_remoteTraffic;
+static std::string g_remoteSerialPort;
+static void esp_record_tx(pm_esp::Kind kind,int id,int value,uint32_t tick,int fn){
+    g_espTraffic.add(kind,id,value,tick,fn);
+    g_remoteTraffic.add(kind,id,value,tick,fn);
+}
 static pm_meshlink::VideoReplies g_videoReplies;
 static void esp_send_id(int id,int target=pm_meshlink::target_default,bool videoReply=false){
     if(videoReply && g_serialLegacy)return;
@@ -1982,16 +1990,16 @@ static void esp_send_id(int id,int target=pm_meshlink::target_default,bool video
     const int fn=videoReply?pm_meshlink::video_fn:(g_serialLegacy?-1:g_meshRouting.send_fn(target));
     if(g_bridgeReady.load() && g_espTx.size()<64){
         g_espTx.push_back({id,fn});
-        g_espTraffic.add(pm_esp::Kind::TxPending,id,0,SDL_GetTicks(),fn);
+        esp_record_tx(pm_esp::Kind::TxPending,id,0,SDL_GetTicks(),fn);
         fprintf(stderr,"[ESP-TX] ID %d FN %d in Sendewarteschlange\n",id,fn);
     }else{
-        g_espTraffic.add(pm_esp::Kind::TxError,id,0,SDL_GetTicks(),fn);
+        esp_record_tx(pm_esp::Kind::TxError,id,0,SDL_GetTicks(),fn);
         fprintf(stderr,"[ESP-TX] ID %d nicht gesendet (USB offline oder Queue voll)\n",id);
     }
 }
 static void esp_clear_tx_locked(){
     g_videoReplies.pending=0;
-    for(const auto& e:g_espTx)g_espTraffic.add(pm_esp::Kind::TxError,e.id,0,SDL_GetTicks(),e.function);
+    for(const auto& e:g_espTx)esp_record_tx(pm_esp::Kind::TxError,e.id,0,SDL_GetTicks(),e.function);
     g_espTx.clear();
 }
 static std::vector<EspTrig> g_espTriggerQueue; // empfangene Trigger, im Main-Loop verarbeitet
@@ -2077,7 +2085,7 @@ static void serial_session(int fd) {
     auto failInFlight=[&](){
         if(inFlight.id>0){
             std::lock_guard<std::mutex> lock(g_espMtx);
-            g_espTraffic.add(pm_esp::Kind::TxError,inFlight.id,0,SDL_GetTicks(),inFlight.function);
+            esp_record_tx(pm_esp::Kind::TxError,inFlight.id,0,SDL_GetTicks(),inFlight.function);
         }
         inFlight={-1,-1};
     };
@@ -2099,7 +2107,7 @@ static void serial_session(int fd) {
             if(!g_serialLegacy && g_espTx.size()<64){
                 if(int id=g_videoReplies.take(nowTick)){
                     g_espTx.push_back({id,pm_meshlink::video_fn});
-                    g_espTraffic.add(pm_esp::Kind::TxPending,id,0,nowTick,pm_meshlink::video_fn);
+                    esp_record_tx(pm_esp::Kind::TxPending,id,0,nowTick,pm_meshlink::video_fn);
                 }
             }
             if(!g_espTx.empty()){
@@ -2120,7 +2128,7 @@ static void serial_session(int fd) {
                 if(tx.empty()&&inFlight.id>0){
                     if(!g_serialLegacy){
                         std::lock_guard<std::mutex> lock(g_espMtx);
-                        g_espTraffic.add(pm_esp::Kind::TxUsb,inFlight.id,0,SDL_GetTicks(),inFlight.function);
+                        esp_record_tx(pm_esp::Kind::TxUsb,inFlight.id,0,SDL_GetTicks(),inFlight.function);
                         fprintf(stderr,"[ESP-TX] ID %d FN %d an USB geschrieben (keine Funkquittung)\n",inFlight.id,inFlight.function);
                     }
                     inFlight={-1,-1};
@@ -2145,6 +2153,7 @@ static void serial_session(int fd) {
                 if(meshParser.feed(c,SDL_GetTicks(),packet)){
                     const int id=packet[0],fn=packet[1],fade=pm_meshlink::fade(packet);
                     std::lock_guard<std::mutex> lock(g_espMtx);
+                    g_remoteTraffic.add(pm_esp::Kind::Rx,id,packet[2],SDL_GetTicks(),fn,true);
                     if(fn==pm_meshlink::query_fn){
                         g_videoReplies.query(id,SDL_GetTicks());
                         continue;
@@ -2174,11 +2183,13 @@ static void serial_session(int fd) {
                     fprintf(stderr,"[ESP-Serial] -> ID %d val1 %d\n",pendingId,val1);
                     std::lock_guard<std::mutex> lk(g_espMtx);
                     g_espTraffic.add(pm_esp::Kind::Rx,pendingId,std::clamp(val1,0,255),SDL_GetTicks());
+                    g_remoteTraffic.add(pm_esp::Kind::Rx,pendingId,std::clamp(val1,0,255),SDL_GetTicks());
                     if(g_espTriggerQueue.size()<256)g_espTriggerQueue.push_back({pendingId,std::clamp(val1,0,255)});
                     pendingId=-1;
                 } else if(lineBuf.rfind("TX_",0)==0){
                     std::lock_guard<std::mutex> lk(g_espMtx);
                     g_espTraffic.ack(lineBuf.c_str(),SDL_GetTicks());
+                    g_remoteTraffic.ack(lineBuf.c_str(),SDL_GetTicks());
                 }
                 lineBuf.clear();
             } else if(lineBuf.size()<96 && (unsigned char)c>=32) lineBuf+=c;
@@ -2207,6 +2218,7 @@ static void serial_thread_func() {
         // Nonblocking: TX darf weder Rendering noch RX blockieren.
         fprintf(stderr, "Serial: verbunden mit %s (115200 baud)\n", port.c_str());
         announced = true;
+        {std::lock_guard<std::mutex> lock(g_espMtx);g_remoteSerialPort=port;}
         serial_session(fd);
         g_serialConnected=false;g_bridgeReady=false;
         {std::lock_guard<std::mutex> lock(g_espMtx);esp_clear_tx_locked();}
@@ -9499,11 +9511,30 @@ static void replacement_remote(const std::string& command){
     if(!chosen||!pm_project::ready(root)||std::filesystem::is_symlink(dir,ec)||ec||std::filesystem::is_symlink(path,ec)||ec){replacement_result(filename,"Quelle oder Upload nicht verfuegbar");return;}
     replacement_start(*chosen,path.string(),filename);
 }
+// One mapping snapshot per touch, shared with the desktop undo stack.
+// Older clients omit the token and send one edit per command.
+static uint32_t g_remoteLayoutGesture=0;
+static bool layout_can_undo();
+static bool layout_can_redo();
+static void remote_capture_layout(uint32_t token){
+    if(token && token==g_remoteLayoutGesture)return;
+    layout_capture_undo();
+    g_remoteLayoutGesture=token;
+}
+static bool remote_read_gesture(std::istringstream& in,uint32_t& token){
+    token=0;
+    in>>std::ws;
+    if(in.eof())return true;
+    uint64_t value=0;std::string extra;
+    if(!(in>>value)||!value||value>UINT32_MAX||(in>>extra))return false;
+    token=uint32_t(value);
+    return true;
+}
 // Relative, rate-limited touch pad commands. Browser sends increments only while
 // a finger is down: network disconnect cannot leave a moving layer behind.
 // Mapped sources use a shared normalized canvas quad; legacy sources use the
 // physical corner positions relative to each owning output (no projector crop).
-static bool remote_transform(uint64_t group,const std::string& mode,double a,double b){
+static bool remote_transform(uint64_t group,const std::string& mode,double a,double b,uint32_t gesture){
     Layer* chosen=remote_find_source(group);
     if(!chosen || !std::isfinite(a) || !std::isfinite(b))return false;
     if(mode=="move"){
@@ -9512,6 +9543,9 @@ static bool remote_transform(uint64_t group,const std::string& mode,double a,dou
         if(std::fabs(a)>15.0 || std::fabs(b)>.030)return false;
     }else return false;
     if(chosen->canvasLocked)return false;
+    if(a==0 && b==0)return false;
+    bool captured=false;
+    auto capture=[&](){if(!captured){remote_capture_layout(gesture);captured=true;}};
     // Geometry is stored either in canvas-normalised UV or in output pixels.
     // Rotate in PHYSICAL pixels: rotating UV directly on a 6000x3000 canvas
     // stretches a rectangle into a rhombus (the reported 1.3.93 bug).
@@ -9525,6 +9559,7 @@ static bool remote_transform(uint64_t group,const std::string& mode,double a,dou
         const float h=std::hypot((pts[3].x-pts[0].x)*sx,(pts[3].y-pts[0].y)*sy);
         if(w<.002f*width||h<.002f*height||w>8.f*width||h>8.f*height)return false;
         if(mode=="move"){
+            capture();
             for(int k=0;k<4;k++){
                 pts[k].x+=float(a)*width/sx;
                 pts[k].y+=float(b)*height/sy;
@@ -9534,6 +9569,7 @@ static bool remote_transform(uint64_t group,const std::string& mode,double a,dou
             const float c=std::cos(angle),sn=std::sin(angle),factor=std::exp(float(b));
             if(w*factor<.002f*width||h*factor<.002f*height||
                w*factor>8.f*width||h*factor>8.f*height)return false;
+            capture();
             for(int k=0;k<4;k++){
                 const float dx=pts[k].x*sx-center.x,dy=pts[k].y*sy-center.y;
                 pts[k].x=(center.x+factor*(dx*c-dy*sn))/sx;
@@ -9654,6 +9690,8 @@ static void remote_preview_command(const std::string& verb,uint64_t output,std::
     const double width=std::hypot((next[1].x-next[0].x)*sx,(next[1].y-next[0].y)*sy);
     const double height=std::hypot((next[3].x-next[0].x)*sx,(next[3].y-next[0].y)*sy);
     if(width<W*.002||height<H*.002||width>W*8||height>H*8)return;
+    if(std::equal(next,next+4,corners,[](Vec2 a,Vec2 b){return a.x==b.x&&a.y==b.y;}))return;
+    remote_capture_layout(uint32_t(nonce));
     std::copy(next,next+4,corners);l->userMoved=true;
     if(l->canvasMapped){canvas_media_propagate_group(*l);canvas_media_refresh_all_local();}
 }
@@ -9690,11 +9728,13 @@ static void remote_projector_command(const std::string& verb,uint64_t id,std::is
     Layer* crop=projection_layer(*w);if(!crop)return;
     if(verb=="OCP"){
         if(w->projectionLocked)return;
-        float u0,v0,u1,v1;std::string extra;
-        if(!(iss>>u0>>v0>>u1>>v1)||(iss>>extra))return;
+        float u0,v0,u1,v1;uint32_t gesture;
+        if(!(iss>>u0>>v0>>u1>>v1)||!remote_read_gesture(iss,gesture))return;
         if(!std::isfinite(u0)||!std::isfinite(v0)||!std::isfinite(u1)||!std::isfinite(v1)||
            u0< -1.f||v0< -1.f||u1>2.f||v1>2.f||u1-u0<.015f||v1-v0<.015f||
            u1-u0>2.f||v1-v0>2.f)return;
+        if(crop->sourceUV[0]==u0&&crop->sourceUV[1]==v0&&crop->sourceUV[2]==u1&&crop->sourceUV[3]==v1)return;
+        remote_capture_layout(gesture);
         crop->sourceUV[0]=u0;crop->sourceUV[1]=v0;
         crop->sourceUV[2]=u1;crop->sourceUV[3]=v1;
         w->viewCropReady=true;
@@ -9702,14 +9742,16 @@ static void remote_projector_command(const std::string& verb,uint64_t id,std::is
         canvas_media_refresh_all_local();
     }else if(verb=="OWP"){
         if(w->projectionLocked)return;
-        int index=-1;float x,y;std::string extra;
-        if(!(iss>>index>>x>>y)||(iss>>extra)||index<0||index>3||
+        int index=-1;float x,y;uint32_t gesture;
+        if(!(iss>>index>>x>>y)||!remote_read_gesture(iss,gesture)||index<0||index>3||
            !std::isfinite(x)||!std::isfinite(y)||x<-.5f||x>1.5f||y<-.5f||y>1.5f)return;
         Vec2 corners[4];
         for(int k=0;k<4;k++)corners[k]=w->projectorWarpReady?w->projectorWarp[k]:
             Vec2{float(k==1||k==2),float(k>=2)};
+        if(corners[index].x==x&&corners[index].y==y)return;
         corners[index]={x,y};
         if(!remote_valid_warp(corners))return;
+        remote_capture_layout(gesture);
         std::copy(corners,corners+4,w->projectorWarp);
         w->projectorWarpReady=true;
         apply_projector_warp(*w,*crop);
@@ -9719,6 +9761,7 @@ static void remote_projector_command(const std::string& verb,uint64_t id,std::is
         reset_projection_crop(*w);
     }else if(verb=="ORS"){
         std::string extra;if(w->projectionLocked || (iss>>extra))return;
+        layout_capture_undo();
         for(int k=0;k<4;k++)w->projectorWarp[k]={float(k==1||k==2),float(k>=2)};
         w->projectorWarpReady=true;
         apply_projector_warp(*w,*crop);canvas_media_refresh_all_local();
@@ -9736,6 +9779,7 @@ static void set_remote_edit_mode(bool enabled);
 static void remote_reset_source(Layer& chosen,const std::string& section){
     const uint64_t group=chosen.sourceGroup;
     if(section=="transform" && chosen.canvasLocked)return;
+    if(section=="transform")layout_capture_undo();
     if(section=="transform" && chosen.canvasMapped){
         const float cw=float(std::max(1,g_canvasW)),ch=float(std::max(1,g_canvasH));
         const int vw=chosen.frame.width>0?chosen.frame.width:chosen.texW;
@@ -9792,6 +9836,13 @@ static void remote_command(const std::string& cmd){
     std::istringstream iss(cmd);
     std::string verb;uint64_t group=0;
     if(!(iss>>verb>>group) || !group)return;
+    if(verb=="HST" && group==1){
+        std::string action,extra;
+        if(!(iss>>action)||(iss>>extra))return;
+        if(action=="undo")layout_undo();
+        else if(action=="redo")layout_redo();
+        return;
+    }
     if(verb=="KEY" && group==1){remote_keyboard_command(iss);return;}
     if(verb=="CVR" && group==1){
         std::string profile, extra;
@@ -10191,9 +10242,9 @@ static void remote_command(const std::string& cmd){
         return;
     }
     if(verb=="TRF"){
-        std::string mode,extra;double a=0,b=0;
-        if(!(iss>>mode>>a>>b) || (iss>>extra))return;
-        remote_transform(group,mode,a,b);
+        std::string mode;double a=0,b=0;uint32_t gesture;
+        if(!(iss>>mode>>a>>b) || !remote_read_gesture(iss,gesture))return;
+        remote_transform(group,mode,a,b,gesture);
         return;
     }
     if(verb=="IMG"){
@@ -10214,6 +10265,7 @@ static void remote_command(const std::string& cmd){
              (name=="lumaMode" && (value==0||value==1||value==2)) ||
              (name=="lumaThreshold" && value>=0 && value<=1) ||
              (name=="lumaSoftness" && value>=0 && value<=.5)))return;
+        if((name=="flipX"&&l->flipX!=(value!=0))||(name=="flipY"&&l->flipY!=(value!=0)))layout_capture_undo();
         for(Window* owner:g_windows)if(!owner->isOverviewTool)
             for(Layer* other:owner->layers)if(other->sourceGroup==group){
                 if(name=="brightness")other->brightness=value;
@@ -10290,10 +10342,57 @@ static void remote_command(const std::string& cmd){
     // The ordinary 2-second autosave persists slider motion, without
     // forcing expensive writes on every browser drag event.
 }
+static std::string remote_esp_json(){
+    pm_esp::Traffic traffic;
+    std::string port;
+    bool connected,ready;
+    {
+        std::lock_guard<std::mutex> lock(g_espMtx);
+        traffic=g_remoteTraffic;
+        connected=g_serialConnected.load();
+        ready=connected && g_bridgeReady.load();
+        if(connected)port=g_remoteSerialPort;
+    }
+    const uint32_t now=SDL_GetTicks();
+    std::ostringstream out;
+    auto event=[&](const pm_esp::Event& e){
+        using Kind=pm_esp::Kind;
+        const char* kind=e.kind==Kind::Rx?"rx":e.kind==Kind::TxUsb?"usb":
+            e.kind==Kind::TxQueued?"queued":e.kind==Kind::TxError?"error":"pending";
+        out<<"{\"kind\":\""<<kind<<"\",\"id\":"<<e.id<<",\"fn\":"<<e.function
+           <<",\"value\":"<<e.value<<",\"ageMs\":"<<uint32_t(now-e.tick)<<"}";
+    };
+    out<<"{\"connected\":"<<(connected?"true":"false")<<",\"ready\":"<<(ready?"true":"false")
+       <<",\"port\":"<<pm_remote::json_escape(port)<<",\"legacy\":"<<(g_serialLegacy?"true":"false")
+       <<",\"rx\":"<<traffic.rx<<",\"tx\":"<<traffic.tx<<",\"errors\":"<<traffic.errors;
+    if(traffic.rx){out<<",\"lastRx\":";event(traffic.lastRx);}
+    if(traffic.lastTx.id){out<<",\"lastTx\":";event(traffic.lastTx);}
+    out<<",\"recent\":[";
+    for(unsigned i=0;i<traffic.count;++i){if(i)out<<",";event(traffic.recent(i));}
+    out<<"]}";
+    return out.str();
+}
+static std::string remote_advice_json(){
+    std::ostringstream out;
+    out<<"{\"warnings\":"<<g_mediaWarnings<<",\"total\":"<<g_mediaAdvice.size()<<",\"items\":[";
+    // Already sorted with warnings first. Keep the periodic payload bounded.
+    for(size_t i=0;i<std::min<size_t>(g_mediaAdvice.size(),16);++i){
+        const auto& item=g_mediaAdvice[i];
+        if(i)out<<",";
+        out<<"{\"name\":"<<pm_remote::json_escape(item.name)<<",\"detail\":"<<pm_remote::json_escape(item.detail)
+           <<",\"warning\":"<<(item.warning?"true":"false")<<"}";
+    }
+    out<<"]}";
+    return out.str();
+}
 static std::string remote_status_json(){
     std::ostringstream out;
     out<<"{\"version\":"<<pm_remote::json_escape(pm_running_version())
        <<",\"keyboard\":true"
+       <<",\"history\":{\"undo\":"<<(layout_can_undo()?"true":"false")
+       <<",\"redo\":"<<(layout_can_redo()?"true":"false")<<"}"
+       <<",\"esp\":"<<remote_esp_json()
+       <<",\"advice\":"<<remote_advice_json()
        <<",\"fps\":"<<std::max(0.f,g_fps)
        <<",\"videoFps\":"<<std::max(0.f,g_videoFps)
        <<",\"conversion\":"<<remote_conversion_json()
@@ -14022,7 +14121,7 @@ static std::string pm_proxy_geometry_snapshot(){
 }
 static void pm_media_advice_tick(){
     static uint32_t last=0;
-    if(!g_editMode){g_mediaAdvice.clear();g_mediaStatus.clear();g_mediaWarnings=0;last=0;return;}
+    if(!g_editMode && !g_remote.enabled){g_mediaAdvice.clear();g_mediaStatus.clear();g_mediaWarnings=0;last=0;return;}
     const uint32_t now=SDL_GetTicks();if(last && now-last<900u)return;last=now;
     struct Entry {pm_proxy::Demand demand;int w=0,h=0;bool uncertain=false;};
     std::map<std::string,Entry> entries;
@@ -20313,6 +20412,9 @@ static void set_global_paint_color(int color) {
 // Pointers are checked against live layers before use; deleted sources are ignored.
 struct LayoutUndoLayer {
     Layer* pointer=nullptr;
+    uint64_t sourceGroup=0;
+    bool flipX=false,flipY=false,userMoved=false,freeScale=false,aspectPending=false,fullformat=false;
+    Vec2 fullformatPrevious[4]{};
     Vec2 corners[4]{},canvasCorners[4]{};
     float sourceUV[4]{};
     float sourceRotationDeg=0;
@@ -20342,7 +20444,10 @@ static LayoutUndoState layout_snapshot(){
         for(int k=0;k<4;++k)out.projectorWarp[k]=w->projectorWarp[k];
         st.outputs.push_back(out);
         for(Layer* l:w->layers){
-            LayoutUndoLayer v;v.pointer=l;
+            LayoutUndoLayer v;v.pointer=l;v.sourceGroup=l->sourceGroup;
+            v.flipX=l->flipX;v.flipY=l->flipY;v.userMoved=l->userMoved;
+            v.freeScale=l->canvasFreeScale;v.aspectPending=l->canvasAspectPending;v.fullformat=l->fullformatSaved;
+            if(v.fullformat)std::copy(l->fullformatPrevious,l->fullformatPrevious+4,v.fullformatPrevious);
             for(int i=0;i<4;++i){v.corners[i]=l->corners[i];v.canvasCorners[i]=l->canvasCorners[i];v.sourceUV[i]=l->sourceUV[i];}
             v.sourceRotationDeg=l->sourceRotationDeg;
             st.layers.push_back(v);
@@ -20354,7 +20459,8 @@ static bool layout_same(const LayoutUndoState& a,const LayoutUndoState& b){
     if(a.layers.size()!=b.layers.size()||a.outputs.size()!=b.outputs.size())return false;
     for(size_t i=0;i<a.layers.size();++i){
         const auto& x=a.layers[i];const auto& y=b.layers[i];
-        if(x.pointer!=y.pointer||x.sourceRotationDeg!=y.sourceRotationDeg)return false;
+        if(x.pointer!=y.pointer||x.sourceGroup!=y.sourceGroup||x.sourceRotationDeg!=y.sourceRotationDeg||
+           x.flipX!=y.flipX||x.flipY!=y.flipY||x.freeScale!=y.freeScale||x.fullformat!=y.fullformat)return false;
         for(int k=0;k<4;++k){
             if(x.corners[k].x!=y.corners[k].x||x.corners[k].y!=y.corners[k].y||
                x.canvasCorners[k].x!=y.canvasCorners[k].x||x.canvasCorners[k].y!=y.canvasCorners[k].y||
@@ -20390,15 +20496,24 @@ static void layout_restore(const LayoutUndoState& st){
                 alive=true;break;
             }
         }
-        if(!alive)continue;
+        if(!alive||v.pointer->sourceGroup!=v.sourceGroup)continue;
         Layer* l=v.pointer;
+        l->flipX=v.flipX;l->flipY=v.flipY;l->userMoved=v.userMoved;
+        l->canvasFreeScale=v.freeScale;l->canvasAspectPending=v.aspectPending;l->fullformatSaved=v.fullformat;
+        if(v.fullformat)std::copy(v.fullformatPrevious,v.fullformatPrevious+4,l->fullformatPrevious);
         for(int i=0;i<4;++i){l->corners[i]=v.corners[i];l->canvasCorners[i]=v.canvasCorners[i];l->sourceUV[i]=v.sourceUV[i];}
         l->sourceRotationDeg=v.sourceRotationDeg;
     }
     canvas_media_refresh_all_local();
     g_layoutHistoryBusy=false;
 }
+static bool layout_can_undo(){
+    if(g_layoutUndo.empty())return false;
+    return g_layoutUndo.size()>1||!layout_same(g_layoutUndo.back(),layout_snapshot());
+}
+static bool layout_can_redo(){return !g_layoutRedo.empty();}
 static void layout_capture_undo(){
+    g_remoteLayoutGesture=0;
     if(g_layoutHistoryBusy)return; // O can be edited even while outputs are in RUN.
     auto st=layout_snapshot();
     if(!g_layoutUndo.empty()&&layout_same(g_layoutUndo.back(),st))return;
@@ -20407,6 +20522,7 @@ static void layout_capture_undo(){
     g_layoutRedo.clear();
 }
 static void layout_undo(){
+    g_remoteLayoutGesture=0;
     auto now=layout_snapshot();
     while(!g_layoutUndo.empty()&&layout_same(g_layoutUndo.back(),now))g_layoutUndo.pop_back();
     if(g_layoutUndo.empty()){fprintf(stderr,"[Undo] Keine letzte Mapping-Aenderung\n");return;}
@@ -20419,6 +20535,7 @@ static void layout_undo(){
     save_state(g_statePath,true);
 }
 static void layout_redo(){
+    g_remoteLayoutGesture=0;
     if(g_layoutRedo.empty())return;
     g_layoutUndo.push_back(layout_snapshot());
     layout_restore(g_layoutRedo.back());g_layoutRedo.pop_back();

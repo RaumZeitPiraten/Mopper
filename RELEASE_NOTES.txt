@@ -1,7 +1,11 @@
-MOPPER 1.4.83 · Fernbedienung
+MOPPER 1.4.84 · Fernbedienung
+
+Der neue Reiter ESP-NOW zeigt USB-Verbindung, Empfang, Versand, Fehler und die letzten fünf Ereignisse mit ID und Funktion. USB-Versand bestätigt keine Funkzustellung.
+
+Mit den beiden Pfeilen neben ALL PAUSE kannst du Mapping-Änderungen rückgängig machen und wiederholen. Eine Ziehbewegung zählt als ein Schritt.
+
+Unter SYSTEM stehen Empfehlungen und Leistungswarnungen bei der Konvertierung. Bei Warnungen wird der Reiter rot.
 
 Vollbild für die gesamte Remote über das Symbol neben der FPS-Anzeige. Tastatur und Tastenkürzel findest du unter SYSTEM.
 
 Unter SYSTEM kannst du das Konvertierungsprofil wählen und auf alle Videoquellen anwenden. Updates lassen sich am Handy prüfen und bestätigen. Vor dem Neustart speichert MOPPER die Session. Auf macOS umfasst die Installation den Neustart.
-
-Die Zeitleiste bietet die aktuellen Ziele STANDARD, MOPPER FN70 und GLOBAL FN0 an.
