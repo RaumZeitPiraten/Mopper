@@ -110,6 +110,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 tests/test_timeline_wait_session.py
+          g++ -std=c++17 -I. tests/test_meshlink.cpp -o /tmp/mopper-mesh-test
+          /tmp/mopper-mesh-test
+          python3 tests/test_meshlink_serial.py
+          python3 tests/test_meshlink_session.py
           python3 tests/test_video_id_only.py
           python3 tests/test_video_pause_routing.py
           node tests/test_remote_timeline_client.js

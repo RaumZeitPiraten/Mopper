@@ -1,1 +1,5 @@
-Update-Abnahmetest: Linux-Installationssperre, erneute Installation nach Rollback, Protokoll fuer Binaerupdates. macOS-Rollback im Menue und Wiederherstellung bei fehlgeschlagenem Startbefehl. Keine neuen Mapping-Funktionen.
+MOPPER 1.4.82 für Linux, Raspberry Pi und macOS
+
+Alle MOPPER verwenden für gemeinsame Trigger FN70. Bisherige Einzelziele in FFT- und Timeline-Markern werden beim Laden auf MOPPER umgestellt. GLOBAL FN0 bleibt verfügbar.
+
+FN71 meldet eine vergebene Video-ID bei syncALL, bei einer passenden Einzelabfrage und beim Zuweisen der ID. Das Abspielen sendet keine Rückmeldung. Für den gemeinsamen Betrieb bitte alle MOPPER im Mesh aktualisieren, da ältere Versionen FN71 als Trigger behandeln können.

@@ -25,12 +25,12 @@ int main(){
     load("FFT_MARK 7 440 100 0.35 650 1 1 1");
     load("FFT_MARK 7 440 100 0.35 650 1 1 1 4");
     load("FFT_MARK 7 440 100 0.35 650 1 1 1 99");
-    assert(g_fftMarkers.size()==3 && g_fftMarkers[0].target==-1 && g_fftMarkers[1].target==4 && g_fftMarkers[2].target==-1);
+    assert(g_fftMarkers.size()==3 && g_fftMarkers[0].target==-1 && g_fftMarkers[1].target==pm_meshlink::target_event && g_fftMarkers[2].target==-1);
     load("TL_MARK 5 7 2.5 1 1");
     load("TL_MARK 5 7 2.5 1 1 11");
     load("TL_MARK 5 7 2.5 1 1 99");
     auto& m=g_tlTracks[5].markers;
-    assert(m.size()==3 && m[0].target==-1 && m[1].target==11 && m[2].target==-1);
+    assert(m.size()==3 && m[0].target==-1 && m[1].target==pm_meshlink::target_event && m[2].target==-1);
     assert(m[1].sec==2.5 && m[1].radio && m[1].local);
 }
 '''
