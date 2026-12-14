@@ -1164,7 +1164,7 @@ enum PieAction {
     PA_TOOL_START_TOGGLE, PA_TOOL_START_CLEAR, PA_TOOL_ID_TOGGLE,
     PA_TOOL_INFLUENCE_TOGGLE,
     PA_OPEN_DEPTH, PA_AVAHI_SETUP, PA_REMOTE_QR,
-    PA_MESH_PREV, PA_MESH_NEXT, PA_MESH_GLOBAL, PA_MESH_MIC, PA_MESH_OTHERS, PA_MESH_DEFAULT,
+    PA_MESH_GLOBAL, PA_MESH_MIC, PA_MESH_DEFAULT,
     PA_PIE_MODE_TOGGLE, // UI-only: never stored in a project
     PA_DYN_BLOB_BASE=1000, PA_DYN_BLOB_GROUP=1100, PA_DYN_BLOB_LAST=1107
 };
@@ -1956,9 +1956,9 @@ static pm_meshlink::Routing esp_load_routing(){
     pm_meshlink::Routing r;
     std::ifstream f(pm_project::config()/"esp-routing");
     int n=1,global=1,mic=1,others=0,target=0;
-    if(f>>n>>global>>mic>>others>>target && pm_meshlink::valid_instance(n) &&
-       (target==pm_meshlink::target_event||target==pm_meshlink::target_global)){
-        r.instance=n;r.global=global!=0;r.mic=mic!=0;r.other_events=others!=0;r.default_target=target;
+    // Keep reading the five legacy fields, ignoring instance and peer filter.
+    if(f>>n>>global>>mic>>others>>target && (target==0||target==1)){
+        r.global=global!=0;r.mic=mic!=0;r.default_target=target;
     }else{
         std::ifstream old(pm_project::config()/"esp-function");int fn=70;
         if(old>>fn && fn==0)r.default_target=pm_meshlink::target_global;
@@ -1972,10 +1972,12 @@ static std::atomic<bool> g_serialConnected{false};
 struct EspTx {int id;int function;};
 static std::vector<EspTx> g_espTx;
 static pm_esp::Traffic g_espTraffic;
-static void esp_send_id(int id,int target=pm_meshlink::target_default){
+static pm_meshlink::VideoReplies g_videoReplies;
+static void esp_send_id(int id,int target=pm_meshlink::target_default,bool videoReply=false){
+    if(videoReply && g_serialLegacy)return;
     if(id<1||id>30)return;
     std::lock_guard<std::mutex> lock(g_espMtx);
-    const int fn=g_serialLegacy?-1:g_meshRouting.send_fn(target);
+    const int fn=videoReply?pm_meshlink::video_fn:(g_serialLegacy?-1:g_meshRouting.send_fn(target));
     if(g_bridgeReady.load() && g_espTx.size()<64){
         g_espTx.push_back({id,fn});
         g_espTraffic.add(pm_esp::Kind::TxPending,id,0,SDL_GetTicks(),fn);
@@ -1986,17 +1988,18 @@ static void esp_send_id(int id,int target=pm_meshlink::target_default){
     }
 }
 static void esp_clear_tx_locked(){
+    g_videoReplies.pending=0;
     for(const auto& e:g_espTx)g_espTraffic.add(pm_esp::Kind::TxError,e.id,0,SDL_GetTicks(),e.function);
     g_espTx.clear();
 }
 static std::vector<EspTrig> g_espTriggerQueue; // empfangene Trigger, im Main-Loop verarbeitet
 
 static bool esp_save_routing(const pm_meshlink::Routing& r){
-    const std::string value=std::to_string(r.instance)+" "+std::to_string(r.global)+" "+
-        std::to_string(r.mic)+" "+std::to_string(r.other_events)+" "+std::to_string(r.default_target);
+    const std::string value="1 "+std::to_string(r.global)+" "+
+        std::to_string(r.mic)+" 0 "+std::to_string(r.default_target);
     if(!pm_project::save_setting("esp-routing",value))return false;
     std::lock_guard<std::mutex> lock(g_espMtx);
-    if(g_meshRouting.instance!=r.instance){esp_clear_tx_locked();g_espTriggerQueue.clear();}
+
     g_meshRouting=r;
     return true;
 }
@@ -2091,6 +2094,12 @@ static void serial_session(int fd) {
         }
         if(tx.empty() && g_bridgeReady.load()){
             std::lock_guard<std::mutex> lock(g_espMtx);
+            if(!g_serialLegacy && g_espTx.size()<64){
+                if(int id=g_videoReplies.take(nowTick)){
+                    g_espTx.push_back({id,pm_meshlink::video_fn});
+                    g_espTraffic.add(pm_esp::Kind::TxPending,id,0,nowTick,pm_meshlink::video_fn);
+                }
+            }
             if(!g_espTx.empty()){
                 inFlight=g_espTx.front();g_espTx.erase(g_espTx.begin());
                 tx=g_serialLegacy?"TX "+std::to_string(inFlight.id)+"\n":
@@ -2134,6 +2143,10 @@ static void serial_session(int fd) {
                 if(meshParser.feed(c,SDL_GetTicks(),packet)){
                     const int id=packet[0],fn=packet[1],fade=pm_meshlink::fade(packet);
                     std::lock_guard<std::mutex> lock(g_espMtx);
+                    if(fn==pm_meshlink::query_fn){
+                        g_videoReplies.query(id,SDL_GetTicks());
+                        continue;
+                    }
                     if(!pm_meshlink::video_accepts(packet))continue;
                     const bool routed=g_meshRouting.accepts(packet);
                     g_espTraffic.add(pm_esp::Kind::Rx,id,packet[2],SDL_GetTicks(),fn);
@@ -5818,9 +5831,9 @@ static bool load_state(const std::string& path, bool startWindowed) {
     while (std::getline(f, line)) {
         if (line.empty()) continue;
         if(line.rfind("FFT ",0)==0){int on=0;if(sscanf(line.c_str(),"FFT %d",&on)==1)g_fftEnabled=on!=0;}
-        else if(line.rfind("FFT_MARK ",0)==0){pm_fft::Marker m;int active=1,local=1,radio=0,target=-1;if(sscanf(line.c_str(),"FFT_MARK %d %f %f %f %d %d %d %d %d",&m.id,&m.hz,&m.width,&m.threshold,&m.cooldown,&active,&local,&radio,&target)>=6 && std::isfinite(m.hz)&&std::isfinite(m.width)&&std::isfinite(m.threshold)&&g_fftMarkers.size()<128){m.id=std::clamp(m.id,1,30);m.hz=std::clamp(m.hz,20.f,20000.f);m.width=std::clamp(m.width,12.f,40000.f);m.threshold=std::clamp(m.threshold,.05f,1.f);m.cooldown=std::clamp(m.cooldown,100,5000);m.active=active!=0;m.local=local!=0;m.radio=radio!=0;m.target=pm_meshlink::valid_target(target)?target:-1;g_fftMarkers.push_back(m);}}
+        else if(line.rfind("FFT_MARK ",0)==0){pm_fft::Marker m;int active=1,local=1,radio=0,target=-1;if(sscanf(line.c_str(),"FFT_MARK %d %f %f %f %d %d %d %d %d",&m.id,&m.hz,&m.width,&m.threshold,&m.cooldown,&active,&local,&radio,&target)>=6 && std::isfinite(m.hz)&&std::isfinite(m.width)&&std::isfinite(m.threshold)&&g_fftMarkers.size()<128){m.id=std::clamp(m.id,1,30);m.hz=std::clamp(m.hz,20.f,20000.f);m.width=std::clamp(m.width,12.f,40000.f);m.threshold=std::clamp(m.threshold,.05f,1.f);m.cooldown=std::clamp(m.cooldown,100,5000);m.active=active!=0;m.local=local!=0;m.radio=radio!=0;m.target=pm_meshlink::load_target(target);g_fftMarkers.push_back(m);}}
         else if(line.rfind("TL_CYCLE ",0)==0){unsigned long long group=0;double sec=0;if(sscanf(line.c_str(),"TL_CYCLE %llu %lf",&group,&sec)==2&&group&&std::isfinite(sec)&&sec>0&&(g_tlTracks.size()<4096||g_tlTracks.count(group)))g_tlTracks[group].cycleSeconds=pm_tl::cycle_seconds(sec);}
-        else if(line.rfind("TL_MARK ",0)==0){unsigned long long group=0;pm_tl::Marker m;int local=1,radio=0,target=-1;if(sscanf(line.c_str(),"TL_MARK %llu %d %lf %d %d %d",&group,&m.id,&m.sec,&local,&radio,&target)>=5&&group&&m.id>=1&&m.id<=30&&std::isfinite(m.sec)&&m.sec>=0&&g_tlTracks.size()<4096){auto& t=g_tlTracks[group];m.local=local!=0;m.radio=radio!=0;m.target=pm_meshlink::valid_target(target)?target:-1;if(t.markers.size()<128)t.markers.push_back(m);}}
+        else if(line.rfind("TL_MARK ",0)==0){unsigned long long group=0;pm_tl::Marker m;int local=1,radio=0,target=-1;if(sscanf(line.c_str(),"TL_MARK %llu %d %lf %d %d %d",&group,&m.id,&m.sec,&local,&radio,&target)>=5&&group&&m.id>=1&&m.id<=30&&std::isfinite(m.sec)&&m.sec>=0&&g_tlTracks.size()<4096){auto& t=g_tlTracks[group];m.local=local!=0;m.radio=radio!=0;m.target=pm_meshlink::load_target(target);if(t.markers.size()<128)t.markers.push_back(m);}}
         else if (line[0] == 'C' && line.size()>2) {
             int cw=0,ch=0; if(sscanf(line.c_str(),"C %d %d",&cw,&ch)==2 && cw>=64 && ch>=64 && cw<=32768 && ch<=32768){g_canvasW=cw;g_canvasH=ch;}
         } else if (line[0] == 'X' && isV13) {
@@ -9978,7 +9991,12 @@ static void remote_command(const std::string& cmd){
             int id=0,on=-1;
             if(!(iss>>id>>on)||(iss>>extra)||id<1||id>30||(on!=0&&on!=1))return;
             const uint32_t bit=uint32_t(1)<<id;
+            bool announced=false;
             for(Layer* other:copies){
+                if(on && !(other->espMask&bit) && tl_playable(*other) && !announced){
+                    esp_send_id(id,pm_meshlink::target_default,true);
+                    announced=true;
+                }
                 if(on)other->espMask|=bit;else other->espMask&=~bit;
                 other->triggerWait=0;
                 if(other->espMask){
@@ -11692,18 +11710,14 @@ static std::vector<ToolControl> tool_controls(const Window& w){
             if(g_remote.failed)textRow("REMOTE FEHLER · KONSOLE PRÜFEN");
         }
         if(heading(TG_MESH,"ESP-NOW / MOPPER")){
-            if(g_serialLegacy)textRow("LEGACY BRIDGE · KEINE INSTANZADRESSIERUNG");
+            if(g_serialLegacy)textRow("LEGACY BRIDGE · KEINE VIDEO-ID-MELDUNG");
             else{
-                char route[96];snprintf(route,sizeof(route),"MOPPER %d · TX FN%d / RX FN%d",g_meshRouting.instance,pm_meshlink::tx_fn(g_meshRouting.instance),pm_meshlink::rx_fn(g_meshRouting.instance));
-                textRow(route);
-                button("INSTANZ -",PA_MESH_PREV,0);button("INSTANZ +",PA_MESH_NEXT,1);
+                textRow("ALLE MOPPER · TRIGGER FN70");
+                textRow("VIDEO-ID VERGEBEN · FN71");
                 toggle("GLOBAL FN0 EMPFANGEN",PA_MESH_GLOBAL);
                 toggle("MIC FN50–52 EMPFANGEN",PA_MESH_MIC);
-                toggle("EVENTS ANDERER MOPPER",PA_MESH_OTHERS);
-                button(g_meshRouting.default_target==pm_meshlink::target_global?"STANDARD TX: GLOBAL FN0":"STANDARD TX: EIGENES EVENT",PA_MESH_DEFAULT,0,1);
-                textRow("VIDEO RX: NUR TRIGGER-ID · ALLE FN");
+                button(g_meshRouting.default_target==pm_meshlink::target_global?"STANDARD TX: GLOBAL FN0":"STANDARD TX: MOPPER FN70",PA_MESH_DEFAULT,0,1);
                 textRow("RX-FILTER NUR FÜR ANDERE QUELLEN");
-                textRow("JE RECHNER EINE EINDEUTIGE INSTANZ");
             }
         }
         if(heading(TG_GENERAL,"SYSTEMSTART / SHUTDOWN")){
@@ -11776,7 +11790,7 @@ static bool tool_button_active(const Window& w,const ToolControl& e){
     }
     if(e.action==PA_MESH_GLOBAL)return g_meshRouting.global;
     if(e.action==PA_MESH_MIC)return g_meshRouting.mic;
-    if(e.action==PA_MESH_OTHERS)return g_meshRouting.other_events;
+
     if(e.action==PA_TOUCH_TOGGLE)return g_touchEnabled;
     if(e.action==PA_FPS_AUTO)return g_fpsMode==-1;
     if(e.action==PA_FPS_30)return g_fpsMode==30;
@@ -11874,7 +11888,7 @@ static std::string tool_group_summary(Layer* l,int group){
         }
         break;
       case TG_MESH:
-        if(g_serialLegacy)add("LEGACY");else{std::snprintf(buf,sizeof(buf),"MOPPER %d",g_meshRouting.instance);add(buf);}
+        add(g_serialLegacy?"LEGACY":"MOPPER FN70");
         break;
       case TG_REMOTE:
         add(g_remote.enabled?"AN":g_remote.failed?"FEHLER":"AUS");
@@ -12290,6 +12304,7 @@ static bool tool_extra_mouse_down(Window& w,float mx,float my){
         if(e.kind==TC_ESP){
             if(Layer* l=timeline_layer(w)){
                 l->espMask ^= (uint32_t(1)<<e.id);
+                if((l->espMask&(1u<<e.id))&&tl_playable(*l))esp_send_id(e.id,pm_meshlink::target_default,true);
                 if(l->espMask && timed_visual_source(*l) && l->playtimeMax<=0)l->playtimeMax=5.;
                 if(l->espMask)l->visible=false;
                 else if(!l->micEnabled){l->visible=true;l->rate=1.;
@@ -12366,7 +12381,7 @@ static float fft_hz(const FFTBox& b,float x){return 20.f*std::pow(1000.f,std::cl
 static float fft_y(const FFTBox& b,float level){return b.y+b.h*(1.f-level);}
 static bool fft_trash(const Window& w,float x,float y){return std::abs(x-w.width*.5f)<27.f && y>=48.f && y<=83.f;}
 static bool fft_has_selection(){return g_fftSelected>=0 && g_fftSelected<int(g_fftMarkers.size());}
-// One shared compact target picker: standard, own event, global, MOPPER 1..10.
+// One shared compact target picker: standard, MOPPER, global.
 static std::string mesh_target_caption(int target){
     if(g_serialLegacy)return "LEGACY";
     if(target==-1)return "STD FN"+std::to_string(g_meshRouting.send_fn())+" v";
@@ -12376,17 +12391,17 @@ static float mesh_target_y(const Window& w,float preferred){
     return std::clamp(preferred,43.f,std::max(43.f,float(w.height)-128.f));
 }
 static void mesh_target_draw(float y,int selected){
-    ui::rrect(10,y,386,122,5,ui::SURFACE_TOP);
-    for(int i=0;i<13;++i){
+    ui::rrect(10,y,386,29,5,ui::SURFACE_TOP);
+    for(int i=0;i<3;++i){
         const int target=i-1;
         const auto label=pm_meshlink::target_label(target);
         draw_timeline_button(14+(i%3)*126,y+3+(i/3)*23,122,22,label.c_str(),target==selected,true);
     }
 }
 static int mesh_target_hit(float x,float y,float top){
-    if(x<14||x>=392||y<top+3||y>=top+118)return -2;
+    if(x<14||x>=392||y<top+3||y>=top+26)return -2;
     const int i=int((y-top-3)/23)*3+int((x-14)/126);
-    if(i>=13||int(x-14)%126>=122)return -2;
+    if(i>=3||int(x-14)%126>=122)return -2;
     return i-1;
 }
 static void fft_draw(Window& w){
@@ -15177,14 +15192,13 @@ static void pie_execute(Window& w, PieAction a) {
 // A projector/editor window is the execution context (GL, selected media,
 // file pickers), never the separate control window.
 static void tool_dispatch(Window& tool,PieAction action){
-    if(action==PA_MESH_PREV||action==PA_MESH_NEXT||action==PA_MESH_GLOBAL||action==PA_MESH_MIC||action==PA_MESH_OTHERS||action==PA_MESH_DEFAULT){
+    if(action==PA_MESH_GLOBAL||action==PA_MESH_MIC||action==PA_MESH_DEFAULT){
         if(g_serialLegacy)return;
         auto r=g_meshRouting;
-        if(action==PA_MESH_PREV)r.instance=std::max(1,r.instance-1);
-        if(action==PA_MESH_NEXT)r.instance=std::min(pm_meshlink::instance_count,r.instance+1);
+
         if(action==PA_MESH_GLOBAL)r.global=!r.global;
         if(action==PA_MESH_MIC)r.mic=!r.mic;
-        if(action==PA_MESH_OTHERS)r.other_events=!r.other_events;
+
         if(action==PA_MESH_DEFAULT)r.default_target=r.default_target==pm_meshlink::target_global?pm_meshlink::target_event:pm_meshlink::target_global;
         if(!esp_save_routing(r))fprintf(stderr,"[ESP] Routing konnte nicht gespeichert werden.\n");
         return;
@@ -18599,7 +18613,7 @@ static void pm_draw_esp_traffic(Window& w,float y){
     glColor4f(ready?.25f:.85f,ready?.90f:.55f,.65f,1.f);
     char title[48];
     if(g_serialLegacy)snprintf(title,sizeof(title),"ESP-NOW %s",ready?"D1 OK":"OFF");
-    else snprintf(title,sizeof(title),"MOPPER %d / %s",g_meshRouting.instance,ready?"USB OK":g_serialConnected.load()?"USB ...":"USB OFF");
+    else snprintf(title,sizeof(title),"MOPPER FN70 / %s",ready?"USB OK":g_serialConnected.load()?"USB ...":"USB OFF");
     draw_text(x+6,y+4,1.25f,title);
     char row[96];
     const uint32_t now=SDL_GetTicks();
@@ -21452,6 +21466,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
             else if (seg >= 0 && act) {
                 int id = seg + 1;
                 act->espMask ^= (1u << id);   // Bit umschalten (Mehrfachauswahl)
+                if((act->espMask&(1u<<id))&&tl_playable(*act))esp_send_id(id,pm_meshlink::target_default,true);
                 fprintf(stderr, "ESP-ID %d fuer Layer %d: %s (Maske=0x%X)\n",
                         id, w.activeLayer,
                         (act->espMask & (1u << id)) ? "AN" : "AUS", act->espMask);
@@ -21899,9 +21914,7 @@ int main(int argc, char** argv) {
         else if (a == "--esp-function" && i+1<argc){
             std::string fn=argv[++i];if(fn!="0"&&fn!="70"){fprintf(stderr,"--esp-function 0|70\n");return 2;}g_meshRouting.default_target=fn=="0"?pm_meshlink::target_global:pm_meshlink::target_event;
         }
-        else if(a=="--mopper-instance"&&i+1<argc){
-            std::string n=argv[++i];int v=std::atoi(n.c_str());if(!pm_meshlink::valid_instance(v)||n!=std::to_string(v)){fprintf(stderr,"--mopper-instance 1..10\n");return 2;}g_meshRouting.instance=v;
-        }
+
         else if (a == "--serial-reset") g_serialReset = true;
         else if (a == "--mic-threshold" && i+1<argc){
             micThresholdCli=true;
@@ -21913,7 +21926,7 @@ int main(int argc, char** argv) {
         else if (a == "--window"  && i + 1 < argc) windowDisplays.push_back(std::atoi(argv[++i]));
         else if (a == "--display" && i + 1 < argc) windowDisplays.push_back(std::atoi(argv[++i]));
         else if (a == "--help" || a == "-h") {
-            fprintf(stderr, "Benutzung: %s [--windowed] [--fresh] [--state-file PFAD] [--canvas 6000x3000] [--import-image /pfad/karte.png] [--camera-device /dev/video0|test] [--vsync] [--max-fps N] [--serial-port /dev/ttyUSB0] [--serial-reset] [--serial-protocol meshlink|legacy] [--esp-function 0|70] [--mopper-instance 1..10] [--window N ...] [quelle ...]\n", argv[0]);
+            fprintf(stderr, "Benutzung: %s [--windowed] [--fresh] [--state-file PFAD] [--canvas 6000x3000] [--import-image /pfad/karte.png] [--camera-device /dev/video0|test] [--vsync] [--max-fps N] [--serial-port /dev/ttyUSB0] [--serial-reset] [--serial-protocol meshlink|legacy] [--esp-function 0|70] [--window N ...] [quelle ...]\n", argv[0]);
             return 0;
         }
         else videoArgs.push_back(a);
@@ -22915,10 +22928,21 @@ int main(int argc, char** argv) {
         // ESP-NOW Trigger verarbeiten (nur im Praesentations-/Geheimmodus)
         {
             std::vector<EspTrig> pending;
-            {std::lock_guard<std::mutex> lk(g_espMtx);pending.swap(g_espTriggerQueue);}
+            uint32_t assigned=0;
+            if(!g_serialLegacy)for(Window* w:g_windows)for(Layer* lp:w->layers)
+                if(lp->espMask && tl_playable(*lp))assigned|=lp->espMask;
+            {
+                std::lock_guard<std::mutex> lk(g_espMtx);
+                g_videoReplies.update(assigned);
+                pending.swap(g_espTriggerQueue);
+            }
+            const size_t radioCount=pending.size();
             for(const auto& e:g_fftEvents){if(e.local)pending.push_back({e.id,0,e.origin});if(e.radio)esp_send_id(e.id,e.target);}
             g_fftEvents.clear();
-            for (const EspTrig& trig : pending) {
+            for (size_t idx=0;idx<pending.size();++idx) {
+                const EspTrig& trig=pending[idx];
+                const bool fromRadio=idx<radioCount;
+                bool reported=false;
                 const int strength=trig.strength<0?trig.val1:trig.strength;
                 // Konfigurierte Module abonnieren ESP-IDs automatisch,
                 // einmal je tatsaechlicher Modul-Instanz/Share-Gruppe.
@@ -22972,7 +22996,13 @@ int main(int argc, char** argv) {
                             tl_live_restart(*lp,SDL_GetTicks());
                         } else {
                             // Einheitlich fuer Foto, Live-Kamera und Video.
-                            if(fileVideo)layer_accept_file_trigger(*lp);
+                            if(fileVideo){
+                                layer_accept_file_trigger(*lp);
+                                if(fromRadio&&!reported){
+                                    esp_send_id(trig.id,pm_meshlink::target_default,true);
+                                    reported=true;
+                                }
+                            }
                             else{layer_trigger_play(*lp,fadeDur);layer_restart_segment(*lp);}
                             fprintf(stderr, "[ESP] ID %d (val1=%d, fade=%.2fs) -> '%s'\n",
                                     trig.id, trig.val1, fileVideo?lp->fadeIn:fadeDur, lp->source.c_str());

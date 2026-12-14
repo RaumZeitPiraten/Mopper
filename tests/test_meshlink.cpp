@@ -4,7 +4,7 @@
 int main(){
     using namespace pm_meshlink;
     Parser parser;
-    Routing r;r.instance=1;
+    Routing r;
     Packet p{};
     std::vector<Packet> got;
     uint32_t time=0;
@@ -12,7 +12,7 @@ int main(){
     const std::string tail="val1 40\r\nval2 0\r\nval3 255\r\nval4 0\r\nval5 0\r\nval6 255\r\n";
     feed("triggerID 7\r\nfunctionID 70\r\n"+tail);
     assert(got.size()==1 && (got[0]==Packet{7,70,40,0,255,0,0,255}));
-    assert(!r.accepts(got[0])&&fade(got[0])==40&&strength(got[0])==40);
+    assert(r.accepts(got[0])&&fade(got[0])==40&&strength(got[0])==40);
     feed("\r\ntriggerID 2\nfunctionID 0\n"+tail);
     assert(got.size()==2 && r.accepts(p)&&fade(p)==0&&strength(p)==255);
     feed("triggerID 30\nfunctionID 52\n"+tail);
@@ -33,28 +33,24 @@ int main(){
     assert(got.size()==6);
     feed("triggerID 1\nfunctionID 70\ntriggerID 9\nfunctionID 0\n"+tail);
     assert(got.size()==7&&p[0]==9&&p[1]==0);
-    for(int n=1;n<=10;++n){
-        Routing a;a.instance=n;
-        assert(a.send_fn()==70+2*(n-1));
-        assert(a.send_fn(target_global)==0);
-        for(int m=1;m<=10;++m){
-            Routing b;b.instance=m;
-            Packet directed{7,uint8_t(a.send_fn(target_first+m-1)),40,0,0,0,0,0};
-            assert(b.accepts(directed));
-            assert(a.accepts(directed)==(n==m));
-            Packet event{7,uint8_t(b.send_fn()),0,0,0,0,0,0};
-            assert(!a.accepts(event));
-            a.other_events=true;assert(a.accepts(event)==(n!=m));a.other_events=false;
-            directed[0]=0;assert(!b.accepts(directed));
-        }
-        a.global=false;a.mic=false;
-        assert(!a.accepts(Packet{7,0,0,0,0,0,0,0}));
-        assert(!a.accepts(Packet{7,51,0,0,0,0,0,0}));
-        a.default_target=target_global;
-        assert(a.send_fn()==0&&a.send_fn(target_event)==tx_fn(n));
+    assert(r.send_fn()==70 && r.send_fn(target_global)==0);
+    for(int n=2;n<=11;++n)assert(load_target(n)==target_event);
+    for(int fn=71;fn<=89;++fn){
+        Packet reply{7,uint8_t(fn)};
+        assert(!video_accepts(reply)&&!r.accepts(reply));
     }
-    for(int id=0;id<256;++id)for(int fn=0;fn<256;++fn)
-        assert(video_accepts(Packet{uint8_t(id),uint8_t(fn),255,9,8,7,6,5})==(id>=1&&id<=30));
+    for(int fn=31;fn<=34;++fn)assert(!video_accepts(Packet{7,uint8_t(fn)}));
+    assert(video_accepts(Packet{7,70})&&video_accepts(Packet{7,0}));
+    r.global=r.mic=false;
+    assert(!r.accepts(Packet{7,0})&&!r.accepts(Packet{7,51}));
+    VideoReplies v;
+    v.update((1u<<7)|(1u<<30));
+    v.query(0,100);
+    assert(!v.take(101)&&v.take(220)==7&&v.take(580)==30&&!v.take(600));
+    v.query(8,610);assert(!v.take(620));
+    v.query(7,630);assert(v.take(630)==7);
+    v.query(0,640);v.update(0);assert(!v.take(1500));
+    assert(encode(7,71)=="7,71,0,0,0,0,0,0\n");
     assert(encode(7,70)=="7,70,0,0,0,0,0,0\n");
     assert(encode(7,0)=="7,0,0,0,0,0,0,0\n");
 }

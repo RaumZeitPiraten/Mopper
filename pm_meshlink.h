@@ -5,42 +5,62 @@
 #include <string_view>
 
 namespace pm_meshlink {
-constexpr int first_fn=70, instance_count=10, last_fn=89;
-constexpr int target_default=-1, target_event=0, target_global=1, target_first=2, target_last=11;
+constexpr int event_fn=70, video_fn=71, query_fn=31;
+constexpr int target_default=-1, target_event=0, target_global=1;
 using Packet=std::array<uint8_t,8>;
-inline bool video_accepts(const Packet& p){return p[0]>=1 && p[0]<=30;}
-inline bool valid_instance(int n){return n>=1&&n<=instance_count;}
-inline bool valid_target(int n){return n>=target_default&&n<=target_last;}
-inline int tx_fn(int n){return first_fn+2*(n-1);}
-inline int rx_fn(int n){return tx_fn(n)+1;}
-inline bool mopper_fn(int fn){return fn>=first_fn&&fn<=last_fn;}
+inline bool video_accepts(const Packet& p){
+    // Preserve ID-only video triggers except discovery, replies and retired routes.
+    const int fn=p[1];
+    return p[0]>=1 && p[0]<=30 && !(fn>=31&&fn<=34) && !(fn>=video_fn&&fn<=89);
+}
+inline bool valid_target(int n){return n>=target_default&&n<=target_global;}
+inline int load_target(int n){
+    if(n>=2&&n<=11)return target_event;
+    return valid_target(n)?n:target_default;
+}
 struct Routing {
-    int instance=1;
-    bool global=true,mic=true,other_events=false;
+    bool global=true,mic=true;
     int default_target=target_event;
     int send_fn(int target=target_default) const {
         if(target==target_default)target=default_target;
-        if(target==target_global)return 0;
-        if(target>=target_first&&target<=target_last)return rx_fn(target-target_first+1);
-        return tx_fn(instance);
+        return target==target_global?0:event_fn;
     }
     bool accepts(const Packet& p) const {
-        if(p[0]<1||p[0]>30)return false; // ID0 reserved for future commands/status
+        if(p[0]<1||p[0]>30)return false;
         int fn=p[1];
-        if(fn==0)return global;
-        if(fn>=50&&fn<=52)return mic;
-        if(fn==rx_fn(instance))return true;
-        return other_events&&mopper_fn(fn)&&fn%2==0&&fn!=tx_fn(instance);
+        return fn==event_fn || (fn==0&&global) || (fn>=50&&fn<=52&&mic);
     }
 };
 inline std::string target_label(int target){
     if(target==target_default)return "STANDARD";
-    if(target==target_event)return "EIGENES EVENT";
-    if(target==target_global)return "GLOBAL";
-    return "MOPPER "+std::to_string(target-target_first+1);
+    return target==target_global?"GLOBAL":"MOPPER 70";
 }
-// FN0/FN50..52 carry no MOPPER fade override. MIC val1 is a bitmask.
-inline int fade(const Packet& p){return mopper_fn(p[1])?p[2]:0;}
+// Access under the serial queue mutex. One pending reply per distinct ID.
+struct VideoReplies {
+    uint32_t assigned=0, pending=0;
+    std::array<uint32_t,31> due{};
+    void update(uint32_t mask){
+        assigned=mask&0x7ffffffeu;
+        pending&=assigned;
+    }
+    void query(int id,uint32_t now){
+        if(id<0||id>30)return;
+        uint32_t bits=id?(assigned&(1u<<id)):assigned;
+        for(int i=1;i<=30;++i)if(bits&(1u<<i)){
+            if(id||!(pending&(1u<<i)))due[i]=now+(id?0:12+15*i);
+        }
+        pending|=bits;
+    }
+    int take(uint32_t now){
+        if(pending)for(int i=1;i<=30;++i)
+            if((pending&(1u<<i))&&int32_t(now-due[i])>=0){
+                pending&=~(1u<<i);
+                return i;
+            }
+        return 0;
+    }
+};
+inline int fade(const Packet& p){return p[1]==event_fn?p[2]:0;}
 inline int strength(const Packet& p){return fade(p)>0?fade(p):255;}
 inline std::string encode(int id,int function){
     return std::to_string(id)+","+std::to_string(function)+",0,0,0,0,0,0\n";
