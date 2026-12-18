@@ -86,6 +86,15 @@
 <div class="sys-row"><span>AUTOSTART <small>Bei der Anmeldung</small></span><button type="button" id="system-autostart" class="mac-switch" role="switch" aria-checked="false"><span class="mac-switch-thumb"></span></button></div>
 <div class="sys-row sys-timer">
   <div class="device-clock"><span>SYSTEMZEIT · MOPPER</span><strong id="system-time">—</strong><small id="system-zone"></small></div>
+  <details id="clock-sync">
+    <summary>ZEITABGLEICH <span id="clock-diff"></span></summary>
+    <div id="phone-clock"></div>
+    <button class="sys-apply" id="clock-single" type="button" disabled>HANDYZEIT ÜBERNEHMEN</button>
+    <button class="sys-apply" id="clock-zone" type="button" disabled>ZEITZONE ÜBERNEHMEN</button>
+    <button class="sys-apply" id="clock-all" type="button" disabled>ALLE MOPPER SYNCHRONISIEREN</button>
+    <div class="sys-note">Einmaliger Abgleich mit diesem Browser. Die automatische Netzwerkzeit bleibt unverändert. Die Zeitzone wird nur separat geändert.</div>
+    <div id="clock-setup"></div><div id="clock-result" role="status"></div>
+  </details>
   <div class="timer-header"><span>ABSCHALTTIMER</span><button type="button" class="sys-apply" id="timer-off" disabled>TIMER AUS</button></div>
   <div id="system-countdown">—</div>
   <div id="timer-modes" role="group" aria-label="Abschaltzeit einstellen">

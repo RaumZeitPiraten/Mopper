@@ -23,6 +23,9 @@ int main(){
     assert(!timer.expired(tick,now+4)&&timer.expired(tick,now+5));
     timer.finish_attempt();
     assert(!timer.active()&&timer.clock_minute()==at&&!timer.expired(tick,now+6));
+    assert(timer.arm_clock(at,now));
+    assert(!timer.expired(Timer::Clock::now(),now+35));
+    assert(timer.target()==instant(2026,12,19,19,45));
     assert(timer.arm_clock(at,now+5));
     assert(timer.target()==instant(2026,12,19,19,45));
     assert(zone_label(now).find("UTC+01:00")!=std::string::npos);

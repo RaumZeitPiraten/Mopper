@@ -10433,6 +10433,8 @@ static std::string remote_advice_json(){
 }
 static std::string remote_status_json(){
     const auto wall=std::time(nullptr);
+    static std::time_t lastZoneCheck=0;
+    if(lastZoneCheck!=wall){tzset();lastZoneCheck=wall;}
     std::ostringstream out;
     out<<"{\"version\":"<<pm_remote::json_escape(pm_running_version())
        <<",\"keyboard\":true"

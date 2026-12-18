@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.86
+
+- Show browser clock drift and offer manual time sync for individual or paired online Linux hosts. Zone changes are separate.
+- Recalculate the local shutdown time after clock corrections.
+- Cache only MacPorts distfiles on Intel runners.
+
 ## 1.4.85
 
 - Persist a local shutdown time as an alternative to the existing countdown. Resolve the next occurrence on the host at every start.

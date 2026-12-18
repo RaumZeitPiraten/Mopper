@@ -2,6 +2,7 @@
 """Local offline MAPPER remote. HTTP UI + authenticated local UDP commands.
 No server dependency. The QR is drawn by MAPPER directly (no Tk popup).
 """
+import sys
 import argparse
 import base64
 import hashlib
@@ -9,6 +10,8 @@ import hmac
 import http.server
 import http.client
 import pm_remote_hub as hubmod
+if sys.platform.startswith("linux"):
+    import remote_clock
 import secrets
 import shutil
 import unicodedata
@@ -20,7 +23,6 @@ import re
 import signal
 import socket
 import subprocess
-import sys
 import threading
 import time
 import stat
@@ -358,6 +360,11 @@ def main():
                 if len(data) > 100_000: raise ValueError('too large')
                 state = json.loads(data)
                 state["update"] = updates.snapshot()
+                if sys.platform.startswith('linux'):
+                    state['clockReady'] = remote_clock.HELPER.is_file()
+                    if not state['clockReady']:
+                        state['clockSetup'] = remote_clock.SETUP
+                state['systemEpochMs'] = time.time_ns()//1000000
                 if hub.mdns_host: state['remoteHost'] = f'{hub.mdns_host}:{args.port}'
                 return self.send_bytes(json.dumps(state).encode())
             except (OSError, ValueError):
@@ -609,6 +616,12 @@ def main():
                 if not isinstance(data, dict): raise ValueError('object required')
                 op = data.get('op', '')
                 group = int(data.get('id', 0))
+                if op == 'syncClock':
+                    if not sys.platform.startswith('linux'):
+                        return 409, {'error':'Nur unter Linux verfügbar'}
+                    if updates.snapshot()['phase'] in ('installing','restarting'):
+                        return 409, {'error':'Update läuft'}
+                    return remote_clock.apply(data)
                 if op == 'update':
                     return updates.request(data)
                 if op in ('convertRefresh', 'systemPower') and updates.snapshot()['phase'] in ('installing','restarting'):

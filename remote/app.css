@@ -494,3 +494,12 @@ header{padding-block:8px;min-height:58px}
 #timer-duration{min-width:0}
 #system-timer-feedback{text-align:left}
 @media(max-width:410px){.device-clock{grid-template-columns:1fr}.device-clock small{grid-column:1;grid-row:3;text-align:left}}
+
+#clock-sync{font-size:12px;line-height:1.55;border:1px solid var(--border);border-radius:8px;padding:8px 10px}
+#clock-sync summary{cursor:pointer;line-height:2.4}
+#clock-diff{color:var(--accent);font-variant-numeric:tabular-nums}
+#clock-diff.warning{color:#ff929d}
+#clock-sync button{width:100%;margin-top:7px}
+#clock-sync button[hidden]{display:none}
+#clock-result,#clock-setup{white-space:pre-line;overflow-wrap:anywhere;user-select:text}
+#clock-setup{color:#ffc480}

@@ -1437,11 +1437,58 @@ async function poll(){
     syncTimelineClock(s.timeline);
     if(padPointer===null&&rotPointer===null&&sizePointer===null)renderTransform(s);
     if(!focused && JSON.stringify(s.controls)!==window.lastControlsSig){window.lastControlsSig=JSON.stringify(s.controls);renderParams(s);}
-  }catch(e){paintShutdown(null);paintDiagnostics(null);$('#global-fps').textContent='— FPS';$('#convert-refresh').disabled=true;updateButton.disabled=true;for(const button of profileButtons)button.disabled=true;timelineClock=null;connection.textContent='● '+(e.message==='Failed to fetch'?'OFFLINE':e.message);
+  }catch(e){paintClock(null);paintShutdown(null);paintDiagnostics(null);$('#global-fps').textContent='— FPS';$('#convert-refresh').disabled=true;updateButton.disabled=true;for(const button of profileButtons)button.disabled=true;timelineClock=null;connection.textContent='● '+(e.message==='Failed to fetch'?'OFFLINE':e.message);
     connection.title='Keine Verbindung zum MOPPER-Rechner. WLAN/Hotspot und REMOTE in MOPPER prüfen.';
     $('#sources-all-off').disabled=true;$('#flashlight-mode').disabled=true;stopMotion();for(const section of sectionResets)$('#reset-'+section).disabled=true;
     connection.classList.remove('ok');paintKeyboard();$('#all-pause').disabled=true;modeButton.disabled=true;$('#system-reboot-button').disabled=true;$('#system-shutdown-button').disabled=true;$('#projector-test-pattern').disabled=true;$('#system-save').disabled=true;}
 }
+// Clock sync uses explicit HTTP requests, never automatic retries.
+let clockBusy=false,clockState=null;
+function phoneZone(){return Intl.DateTimeFormat().resolvedOptions().timeZone||''}
+function paintClock(s){
+  clockState=s;
+  const now=new Date(),zone=phoneZone(),diff=Number(s?.systemEpochMs)-now.getTime();
+  const secs=Math.round(Math.abs(diff)/1000);
+  const label=$('#clock-diff');
+  label.textContent=Number.isFinite(diff)?'· MOPPER '+(secs?(diff<0?'−':'+'):'')+
+    [Math.floor(secs/3600),Math.floor(secs/60)%60,secs%60].map(n=>String(n).padStart(2,'0')).join(':'):'';
+  label.classList.toggle('warning',Math.abs(diff)>=60000);
+  $('#phone-clock').textContent='Browser · '+now.toLocaleString('de-DE')+' · '+zone;
+  $('#clock-setup').textContent=s?.clockSetup?'Einmalig auf dem Linux-Rechner einrichten\n'+s.clockSetup:
+    s&&s.clockReady==null?'Zeitabgleich benötigt MOPPER 1.4.86 oder neuer auf Linux.':'';
+  const blocked=clockBusy||!s||!!s.conversion?.busy;
+  $('#clock-single').disabled=blocked||!s?.clockReady;
+  $('#clock-zone').disabled=blocked||!s?.clockReady||!zone;
+  $('#clock-all').disabled=blocked||hub.clockTargets().length<2;
+}
+async function syncDevices(kind,all=false){
+  if(clockBusy||!clockState)return;
+  const targets=all?hub.clockTargets():[{name:$('#hub-device').selectedOptions[0]?.textContent||'MOPPER',
+    path:apiUrl('/api/action'),headers:apiHeaders()}];
+  const zone=phoneZone();
+  if(!targets.length||!confirm((kind==='zone'?'Zeitzone auf '+zone+' setzen?':'Datum und Uhrzeit von diesem Gerät übernehmen?')+
+      '\n'+targets.map(d=>d.name).join('\n')+'\nDas betrifft den ganzen Rechner und kann den Abschalttermin verschieben.'))return;
+  clockBusy=true;
+  const result=$('#clock-result');
+  result.textContent='Abgleich läuft …';
+  paintClock(clockState);
+  try{
+    const rows=await Promise.all(targets.map(async d=>{
+      const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),8000);
+      try{
+        const res=await fetch(d.path,{method:'POST',headers:{...d.headers,'Content-Type':'application/json'},
+          signal:controller.signal,body:JSON.stringify({op:'syncClock',kind,confirmed:true,value:kind==='zone'?zone:Date.now()})});
+        const data=await res.json();
+        return d.name+' · '+(res.ok&&data.ok?'übernommen':data.error||'nicht bestätigt');
+      }catch{return d.name+' · keine Bestätigung';}
+      finally{clearTimeout(timeout);}
+    }));
+    result.textContent=rows.join('\n');
+  }finally{clockBusy=false;paintClock(clockState);}
+}
+$('#clock-single').onclick=()=>syncDevices('time');
+$('#clock-zone').onclick=()=>syncDevices('zone');
+$('#clock-all').onclick=()=>syncDevices('time',true);
 // Local times arrive already formatted by the selected MOPPER, including via HUB.
 // Never use the phone's date or timezone for the deadline.
 const timerInput=$('#system-timer'),timerOutput=$('#system-timer-label');
@@ -1580,6 +1627,7 @@ function paintSystem(s){
   const sw=$('#system-autostart');sw.classList.toggle('on',!!s.autostart);
   sw.setAttribute('aria-checked',String(!!s.autostart));
   paintShutdown(s);
+  paintClock(s);
   $('#system-save').disabled=false;
   const powerLocked=powerSending||['installing','restarting'].includes(s.update?.phase);
   $('#system-reboot-button').disabled=powerLocked;

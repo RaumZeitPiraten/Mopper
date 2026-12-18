@@ -122,5 +122,13 @@ globalThis.MopperHub=(()=>{
     document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh();});
     window.addEventListener?.('hashchange',()=>{if(!target&&validKey(location.hash.slice(1)))location.reload();});
   }
-  return {target,hubKey,token:validKey(token)?token:'',url,headers,start};
+  function clockTargets(){
+    return devices.filter(d=>d.online&&validId(d.id)).flatMap(d=>{
+      const key=d.self?hubKey:get('mopper-hub-key-'+d.id);
+      if(!validKey(key))return [];
+      return [{name:d.name,path:d.self?'/api/action':'/hub/'+d.id+'/api/action',
+        headers:{Authorization:'Bearer '+key,...(d.self?{}:{'X-Mopper-Hub-Key':hubKey})}}];
+    });
+  }
+  return {clockTargets,target,hubKey,token:validKey(token)?token:'',url,headers,start};
 })();

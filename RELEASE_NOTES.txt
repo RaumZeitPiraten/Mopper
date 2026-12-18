@@ -1,4 +1,8 @@
-MOPPER 1.4.85 · Abschalten nach Uhrzeit
+MOPPER 1.4.86 · Zeitabgleich und Abschalttimer
+
+SYSTEM zeigt die Abweichung zur Browseruhr. Datum und Uhrzeit lassen sich manuell für einen oder alle erreichbaren, gekoppelten Linux-Rechner übernehmen. Die Zeitzone wird separat geändert. Die Netzwerkzeit bleibt unverändert.
+
+Einmalig am Linux-Rechner freischalten. Der Befehl für die Standardinstallation steht unter SYSTEM → ZEITABGLEICH. Damit erhalten der lokale MOPPER-Benutzer und gekoppelte Fernbedienungen die Möglichkeit, die Systemzeit des Rechners zu ändern.
 
 Unter SYSTEM im Reiter der Fernbedienung siehst du die lokale Systemzeit, Zeitzone und den UTC-Abstand des ausgewählten MOPPERs. Wähle UHRZEIT, stelle z. B. 19:45 ein und tippe auf ÜBERNEHMEN. Die Remote zeigt das nächste Abschaltdatum und die Restzeit an.
 

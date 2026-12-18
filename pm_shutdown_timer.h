@@ -67,6 +67,7 @@ public:
         clockMinute_=minutes;
         target_=next;
         lastWall_=wall;
+        lastTick_=Clock::now();
         offset_=local_label(wall,"%z");
         armed_=true;
         return true;
@@ -84,11 +85,14 @@ public:
         // A Pi can boot with an old clock. Reschedule after a clock correction
         // or zone change instead of powering off for a missed date at NTP sync.
         auto offset=local_label(wall,"%z");
-        if(offset!=offset_||wall<lastWall_||wall-lastWall_>90){
-            if(wall>=target_&&wall-target_<60&&local_label(wall,"%H:%M")==hhmm(clockMinute_))return true;
+        const auto elapsed=std::chrono::duration_cast<std::chrono::seconds>(now-lastTick_).count();
+        const auto advance=wall-lastWall_;
+        if(offset!=offset_||advance<0||advance>90||advance>elapsed+2||advance<elapsed-2){
+            if(wall==target_&&local_label(wall,"%H:%M")==hhmm(clockMinute_))return true;
             if(!arm_clock(clockMinute_,wall))return false;
         }
         lastWall_=wall;
+        lastTick_=now;
         return wall>=target_;
     }
     std::int64_t remaining_seconds(TimePoint now=Clock::now(),std::time_t wall=std::time(nullptr)) const {
@@ -100,7 +104,7 @@ public:
             delta+std::chrono::seconds(1)-Clock::duration(1)).count();
     }
 private:
-    TimePoint deadline_{};
+    TimePoint deadline_{},lastTick_{};
     bool armed_=false;
     int clockMinute_=-1;
     std::time_t target_=-1,lastWall_=0;
