@@ -1166,6 +1166,7 @@ enum PieAction {
     PA_OPEN_DEPTH, PA_AVAHI_SETUP, PA_REMOTE_QR,
     PA_MESH_GLOBAL, PA_MESH_MIC, PA_MESH_DEFAULT,
     PA_PIE_MODE_TOGGLE, // UI-only: never stored in a project
+    PA_SHUTDOWN_DURATION, PA_SHUTDOWN_CLOCK,
     PA_DYN_BLOB_BASE=1000, PA_DYN_BLOB_GROUP=1100, PA_DYN_BLOB_LAST=1107
 };
 struct PieItem { const char* label; PieAction action; };
@@ -1176,7 +1177,7 @@ enum SliderField { SF_PLAYTIME, SF_PLAYTIME_START, SF_FADE_IN, SF_FADE_OUT, SF_B
                    SF_BLOB_DENSITY, SF_BLOB_ANALYSIS_SCALE, SF_BLOB_MAX_FPS,
                    SF_BLOB_QUALITY, SF_BLOB_WORM_LENGTH, SF_BLOB_WORM_SPEED, SF_BLOB_WORM_COUNT, SF_BLOB_WORM_CONNECT, SF_BLOB_WORM_RANDOM, SF_BLOB_WORM_TAPER, SF_BLOB_WORM_BRANCH, SF_BLOB_WORM_GROW, SF_SHUTDOWN_MINUTES, SF_CURSOR_SIZE, SF_CROSSHAIR_WIDTH,
                    SF_TOOL_PAINT_RADIUS, SF_TOOL_PAINT_OPACITY, SF_TOOL_PAINT_FEATHER,
-                   SF_TOOL_START_RADIUS, SF_CONTRAST, SF_HIGHLIGHTS,
+                   SF_TOOL_START_RADIUS, SF_CONTRAST, SF_HIGHLIGHTS, SF_CLOCK_HOUR, SF_CLOCK_MINUTE,
                    // Einflussfelder MUESSEN am Ende stehen: SF_INF_THRESHOLD ist
                    // die untere Grenze fuer die Einfluss-Invalidierung.
                    SF_DYN_BLOB_BASE=1000, SF_INF_THRESHOLD=1100, SF_INF_STRENGTH, SF_INF_SOFTNESS, SF_INF_PERSISTENCE };
@@ -1312,14 +1313,20 @@ static PieItem SESSION_ITEMS[] = {
     {"PROJEKTORDNER",PA_PROJECT_FOLDER},
 };
 
+static PieItem SHUTDOWN_MODE_ITEMS[] = {
+    {"DAUER",PA_SHUTDOWN_DURATION},{"UHRZEIT",PA_SHUTDOWN_CLOCK},{"AUS",PA_SHUTDOWN_CANCEL},
+};
 static PieItem SHUTDOWN_CONFIRM_ITEMS[] = {
     {"JA",PA_SHUTDOWN_CONFIRM_YES}, {"NEIN",PA_SHUTDOWN_CONFIRM_NO},
 };
 // The shutdown action is only executed after a positive confirmation.
 static pm_shutdown::Timer g_shutdownTimer;
-// Displayed by the slider only. 0 means disabled, never "poweroff now".
+// Draft values. Midnight is a valid clock choice, zero duration disables the timer.
+static bool g_pendingShutdownClock=false;
+static uint32_t g_shutdownRevision=0;
+static bool g_shutdownSaveFailed=false;
 static int g_pendingShutdownMinutes=0;
-// Persisted as duration (not the current countdown). 0 disables automatic shutdown.
+// Duration is zero in clock mode.
 static int g_shutdownConfiguredMinutes=0;
 static char g_shutdownStatus[48] = "";
 static std::string pm_shutdown_duration_label(int minutes){
@@ -1331,6 +1338,11 @@ static std::string pm_shutdown_duration_label(int minutes){
 }
 static void pm_shutdown_status_update(){
     if(!g_shutdownTimer.active()){g_shutdownStatus[0]=0;return;}
+    if(g_shutdownTimer.clock_minute()>=0){
+        std::snprintf(g_shutdownStatus,sizeof(g_shutdownStatus),"AUS UM %s UHR",
+                      pm_shutdown::hhmm(g_shutdownTimer.clock_minute()).c_str());
+        return;
+    }
     const auto seconds=g_shutdownTimer.remaining_seconds();
     const auto h=seconds/3600, m=(seconds/60)%60, sec=seconds%60;
     std::snprintf(g_shutdownStatus,sizeof(g_shutdownStatus),"AUS IN %02lld:%02lld:%02lld",
@@ -1542,6 +1554,7 @@ struct Window {
     int           toolDragging=-1;
     int           toolLfoHandle=0; // 0=lower endpoint, 1=upper endpoint
     int           toolPendingShutdown=0;
+    int           toolClockMinute=0;
     float         toolPendingModule=0.f;
     bool          toolDeleteConfirm=false;
 
@@ -1770,6 +1783,32 @@ static Window* g_overviewTool = nullptr; // NIE als Medien-/Projektionsausgang s
 // Ein globaler Zeitleisten-Editor als EIGENES verschiebbares SDL-Fenster.
 // Keine Projektion, kein zweiter Decoder, nicht im g_windows-Vektor.
 static Window* g_timelineTool = nullptr;
+static int pm_clock_draft(){
+    if(g_shutdownTimer.clock_minute()>=0)return g_shutdownTimer.clock_minute();
+    const auto later=std::time(nullptr)+3600;
+    std::tm local{};
+    return localtime_r(&later,&local)?local.tm_hour*60+local.tm_min:0;
+}
+// Validate and persist before changing either live mode. Remote and local UI
+// share this path, including cancellation and the confirmation revision.
+static bool pm_apply_shutdown(pm_shutdown::Setting setting){
+    pm_shutdown::Timer next;
+    ++g_shutdownRevision;
+    g_shutdownSaveFailed=true;
+    if(setting.clockMinute>=0){
+        if(!next.arm_clock(setting.clockMinute))return false;
+    }else next.arm_minutes(setting.duration);
+    if(!pm_shutdown::save_setting(setting))return false;
+    g_shutdownConfiguredMinutes=setting.duration;
+    g_shutdownTimer=next;
+    g_shutdownSaveFailed=false;
+    if(g_timelineTool){
+        g_timelineTool->toolPendingShutdown=setting.duration;
+        if(setting.clockMinute>=0)g_timelineTool->toolClockMinute=setting.clockMinute;
+    }
+    pm_shutdown_status_update();
+    return true;
+}
 static int g_legacyEditorDisplay = -1;
 // Registry pro GL-Share-Gruppe, NICHT pro Fenster. Schwache Referenzen
 // erlauben die Freigabe beim Entfernen des letzten Mapping-Layers.
@@ -7141,14 +7180,14 @@ static std::vector<SliderArc> make_influence_sliders() {
     return out;
 }
 
-// Abschalten: ein kontinuierlicher 0..600-Minuten-Ring (1-Minuten-Schritte).
+// One-minute resolution for a duration or a local clock time.
 static std::vector<SliderArc> make_shutdown_slider(){
     const float PI=3.14159265358979323846f;
     SliderArc s{};
     s.label="ABSCHALTEN";s.field=SF_SHUTDOWN_MINUTES;
     s.startAngle=2.f*PI/3.f;s.sweepAngle=5.f*PI/3.f;
     s.color[0]=.25f;s.color[1]=.8f;s.color[2]=1.f;
-    s.unit="MIN";s.userMin=0;s.userMax=600;s.bipolar=false;
+    s.unit="MIN";s.userMin=0;s.userMax=g_pendingShutdownClock?1439:600;s.bipolar=false;
     return {s};
 }
 
@@ -7330,6 +7369,9 @@ static bool pie_item_is_active(const Window& w, PieAction action) {
     case PA_REMOTE_TOGGLE:    return g_remote.enabled;
     case PA_OPEN_SYSTEM:       return g_shutdownTimer.active() || pm_autostart_enabled();
     case PA_SHUTDOWN_OPEN:     return g_shutdownTimer.active();
+    case PA_SHUTDOWN_CLOCK:    return g_shutdownTimer.clock_minute()>=0;
+    case PA_SHUTDOWN_DURATION: return g_shutdownConfiguredMinutes>0;
+    case PA_SHUTDOWN_CANCEL:   return !g_shutdownTimer.active();
     case PA_AUTOSTART_TOGGLE:  return pm_autostart_enabled();
     case PA_UPDATE_OPEN:       return pm_update_cached_available();
     case PA_OPEN_MEDIA:        return pm_active_conversion_action()!=PA_MEDIA_ORIGINAL;
@@ -7448,7 +7490,9 @@ static void draw_pie_items(const Window& w) {
             std::string dynamicSubtitle;
             switch(lv.items[i].action){
                 case PA_AUTOSTART_TOGGLE: subtitle="BEI LOGIN";break;
-                case PA_SHUTDOWN_OPEN: subtitle="NACH ZEIT";break;
+                case PA_SHUTDOWN_OPEN:
+                    dynamicSubtitle=g_shutdownTimer.clock_minute()>=0?"UM "+pm_shutdown::hhmm(g_shutdownTimer.clock_minute()):"NACH ZEIT";
+                    subtitle=dynamicSubtitle.c_str();break;
                 case PA_UPDATE_OPEN:
                     dynamicSubtitle="v"+pm_running_version();
                     subtitle=dynamicSubtitle.c_str();break;
@@ -7519,7 +7563,8 @@ static void draw_pie_items(const Window& w) {
     if(pie_is_system_level(w,lv) || lv.items==SHUTDOWN_CONFIRM_ITEMS){
         std::string note;
         if(lv.items==SHUTDOWN_CONFIRM_ITEMS){
-            note=(g_pendingShutdownMinutes==0)?"ABSCHALT-TIMER DEAKTIVIEREN?":
+            if(g_pendingShutdownClock)note="BEI JEDEM START UM "+pm_shutdown::hhmm(g_pendingShutdownMinutes)+" UHR ABSCHALTEN?";
+            else note=(g_pendingShutdownMinutes==0)?"ABSCHALT-TIMER DEAKTIVIEREN?":
                 ("RECHNER IN "+pm_shutdown_duration_label(g_pendingShutdownMinutes)+" AUSSCHALTEN?");
         }else if(g_shutdownTimer.active()){
             pm_shutdown_status_update();note=g_shutdownStatus;
@@ -7642,7 +7687,7 @@ static void draw_shutdown_slider(const Window& w){
     const float cx=w.pie.cx,cy=w.pie.cy,rin=w.pie.rIn,rout=w.pie.rOut;
     glColor4f(.10f,.12f,.15f,.90f);
     draw_arc_filled(cx,cy,rin,rout,s.startAngle,s.sweepAngle,84);
-    const float portion=std::clamp(float(g_pendingShutdownMinutes)/600.f,0.f,1.f);
+    const float portion=std::clamp(float(g_pendingShutdownMinutes)/float(s.userMax),0.f,1.f);
     if(portion>0.f){
         glColor4f(.15f,.67f,1.f,.88f);
         draw_arc_filled(cx,cy,rin,rout,s.startAngle,s.sweepAngle*portion,90);
@@ -7650,7 +7695,7 @@ static void draw_shutdown_slider(const Window& w){
     glColor4f(.25f,.57f,.65f,.92f);
     draw_ring(cx,cy,rin,96);draw_ring(cx,cy,rout,96);
     // Das fehlende 60-Grad-Segment ist absichtlich eine Luecke.
-    // Hier liegt ein sichtbares, direkt anklickbares AUS-Feld (0 Minuten).
+    // The gap resets a duration to OFF or the clock to midnight.
     const float gapMid=s.startAngle+s.sweepAngle+(.5f*(pm_pie_arc::tau-s.sweepAngle));
     const float gapR=(rin+rout)*.5f;
     const float gapX=cx+gapR*std::cos(gapMid),gapY=cy+gapR*std::sin(gapMid);
@@ -7658,8 +7703,8 @@ static void draw_shutdown_slider(const Window& w){
     glColor4f(g_pendingShutdownMinutes==0 ? .25f : .80f,
               g_pendingShutdownMinutes==0 ? .93f : .85f,
               g_pendingShutdownMinutes==0 ? .95f : .87f,1.f);
-    draw_pie_font(gapX-pie_font_width(offScale,"AUS")*.5f,
-                  gapY-4.f*offScale,offScale,"AUS");
+    draw_pie_font(gapX-pie_font_width(offScale,g_pendingShutdownClock?"00:00":"AUS")*.5f,
+                  gapY-4.f*offScale,offScale,g_pendingShutdownClock?"00:00":"AUS");
     // Thin draggable marker; unlike the filled arc it is visible even at zero.
     const float a=s.startAngle+s.sweepAngle*portion;
     const float x=std::cos(a),y=std::sin(a);
@@ -7674,12 +7719,12 @@ static void draw_shutdown_slider(const Window& w){
             4.f,std::max(4.f,float(w.width)-pie_font_width(scale,str.c_str())-4.f)),
             top,scale,str.c_str());
     };
-    text_center("ABSCHALTEN",cy-rout-30.f,1.25f,.84f,.91f,.96f);
-    text_center(pm_shutdown_duration_label(g_pendingShutdownMinutes),
+    text_center(g_pendingShutdownClock?"ABSCHALTEN UM":"ABSCHALTEN IN",cy-rout-30.f,1.25f,.84f,.91f,.96f);
+    text_center(g_pendingShutdownClock?pm_shutdown::hhmm(g_pendingShutdownMinutes):pm_shutdown_duration_label(g_pendingShutdownMinutes),
                 cy-13.f,1.90f,.86f,.96f,1.f);
     // Center acts as a continue button. Only JA in the next ring arms timer.
     text_center("OK",cy+10.f,1.20f,.31f,.86f,.83f);
-    text_center("0 = AUS   |   10 H MAX",cy+rout+10.f,1.08f,.73f,.83f,.88f);
+    text_center(g_pendingShutdownClock?"SYSTEMZEIT "+pm_shutdown::local_label(std::time(nullptr),"%H:%M:%S %Z"):"0 = AUS   |   10 H MAX",cy+rout+10.f,1.08f,.73f,.83f,.88f);
     text_center("MAUSRAD: +/- 1 MIN",cy+rout+26.f,1.08f,.73f,.83f,.88f);
     if(g_shutdownTimer.active()){
         pm_shutdown_status_update();
@@ -7787,6 +7832,9 @@ static const char* pie_tooltip(PieAction a){
     case PA_OUT_ONLY_HERE:return "NUR AUF DIESEM AUSGANG ZEIGEN";
     case PA_AUTOSTART_TOGGLE:return "MOPPER BEIM LOGIN AUTOMATISCH STARTEN";
     case PA_SHUTDOWN_OPEN:return "AUTOMATISCHEN ABSCHALT-TIMER EINSTELLEN";
+    case PA_SHUTDOWN_DURATION:return "DAUER AB PROGRAMMSTART";
+    case PA_SHUTDOWN_CLOCK:return "UHRZEIT DIESES RECHNERS BEI JEDEM START";
+    case PA_SHUTDOWN_CANCEL:return "AUTOMATISCHES ABSCHALTEN DEAKTIVIEREN";
     case PA_UPDATE_OPEN:return "NEUE VERSION SUCHEN / INSTALLIEREN";
     case PA_UPDATE_ROLLBACK:return "VORHERIGE VERSION WIEDERHERSTELLEN";
     case PA_OPEN_SESSIONS:return "PROJEKTE ÖFFNEN UND SPEICHERN";
@@ -9914,13 +9962,11 @@ static void remote_command(const std::string& cmd){
         if(pm_autostart_enabled()!=(enabled!=0))pm_set_autostart(enabled==1);
         return;
     }
-    if(verb=="SDT" && group==1){
+    if((verb=="SDT"||verb=="SDC") && group==1){
         int minutes=-1;std::string extra;
-        if(!(iss>>minutes)||(iss>>extra)||minutes<0||minutes>600)return;
-        if(!pm_shutdown::save_minutes(minutes))return;
-        g_shutdownConfiguredMinutes=minutes;
-        g_shutdownTimer.arm_minutes(minutes);
-        pm_shutdown_status_update();
+        if(!(iss>>minutes)||(iss>>extra)||minutes<0||minutes>(verb=="SDC"?1439:600))return;
+        if(verb=="SDC")pm_apply_shutdown({0,minutes});
+        else pm_apply_shutdown({minutes,-1});
         return;
     }
     if(verb=="SSV" && group==1){
@@ -10386,6 +10432,7 @@ static std::string remote_advice_json(){
     return out.str();
 }
 static std::string remote_status_json(){
+    const auto wall=std::time(nullptr);
     std::ostringstream out;
     out<<"{\"version\":"<<pm_remote::json_escape(pm_running_version())
        <<",\"keyboard\":true"
@@ -10397,6 +10444,14 @@ static std::string remote_status_json(){
        <<",\"videoFps\":"<<std::max(0.f,g_videoFps)
        <<",\"conversion\":"<<remote_conversion_json()
        <<",\"autostart\":"<<(pm_autostart_enabled()?"true":"false")
+       <<",\"systemTime\":"<<pm_remote::json_escape(pm_shutdown::local_label(wall,"%d.%m.%Y %H:%M:%S"))
+       <<",\"systemZone\":"<<pm_remote::json_escape(pm_shutdown::zone_label(wall))
+       <<",\"shutdownAt\":"<<pm_remote::json_escape(pm_shutdown::hhmm(g_shutdownTimer.clock_minute()))
+       <<",\"shutdownNext\":"<<pm_remote::json_escape(g_shutdownTimer.clock_minute()<0?"":
+           pm_shutdown::local_label(g_shutdownTimer.target(),"%d.%m.%Y %H:%M %Z"))
+       <<",\"shutdownActive\":"<<(g_shutdownTimer.active()?"true":"false")
+       <<",\"shutdownRevision\":"<<g_shutdownRevision
+       <<",\"shutdownSaveFailed\":"<<(g_shutdownSaveFailed?"true":"false")
        <<",\"shutdownMinutes\":"<<g_shutdownConfiguredMinutes
        <<",\"shutdownRemaining\":"<<(g_shutdownTimer.active()?g_shutdownTimer.remaining_seconds():0)
        <<",\"micLevel\":"<<((g_micTrigger||g_remoteMicPreview)?std::clamp(g_micEnvelope,0.f,1.f):0.f)
@@ -11840,8 +11895,16 @@ static std::vector<ToolControl> tool_controls(const Window& w){
         }
         if(heading(TG_GENERAL,"SYSTEMSTART / SHUTDOWN")){
             toggle("MOPPER BEI ANMELDUNG STARTEN",PA_AUTOSTART_TOGGLE);
-            slider("ABSCHALT-TIMER (MIN)",SF_SHUTDOWN_MINUTES,0,600);
-            button("TIMER ÜBERNEHMEN",PA_SHUTDOWN_CONFIRM_YES,0);
+            const auto now=std::time(nullptr);
+            textRow(("SYSTEMZEIT "+pm_shutdown::local_label(now,"%H:%M:%S ")+pm_shutdown::zone_label(now)).c_str());
+            pm_shutdown_status_update();
+            textRow(g_shutdownTimer.active()?g_shutdownStatus:"ABSCHALTTIMER AUS");
+            slider("DAUER AB START",SF_SHUTDOWN_MINUTES,0,600);
+            button("DAUER ÜBERNEHMEN",PA_SHUTDOWN_CONFIRM_YES,0,1);
+            slider("UHRZEIT · STUNDE",SF_CLOCK_HOUR,0,23);
+            slider("UHRZEIT · MINUTE",SF_CLOCK_MINUTE,0,59);
+            textRow("GILT BEI JEDEM START");
+            button(("UM "+pm_shutdown::hhmm(w.toolClockMinute)+" UHR").c_str(),PA_SHUTDOWN_CLOCK,0);
             button("TIMER AUS",PA_SHUTDOWN_CANCEL,1);
         }
         if(heading(TG_UPDATE,"UPDATE")){
@@ -12013,7 +12076,10 @@ static std::string tool_group_summary(Layer* l,int group){
         break;
       case TG_GENERAL:
         if(pm_autostart_enabled())add("AUTOSTART");
-        if(g_shutdownConfiguredMinutes>0){
+        if(g_shutdownTimer.clock_minute()>=0){
+            std::snprintf(buf,sizeof(buf),"UM %s",pm_shutdown::hhmm(g_shutdownTimer.clock_minute()).c_str());
+            add(buf);
+        }else if(g_shutdownConfiguredMinutes>0){
             if(g_shutdownConfiguredMinutes>=60)std::snprintf(buf,sizeof(buf),"TIMER %d H %02d",
                 g_shutdownConfiguredMinutes/60,g_shutdownConfiguredMinutes%60);
             else std::snprintf(buf,sizeof(buf),"TIMER %d MIN",g_shutdownConfiguredMinutes);
@@ -12124,6 +12190,8 @@ static void tool_draw_extra(Window& w){
             double value=e.lo;
             const ModuleControl* control=nullptr;
             if(e.kind==TC_SLIDER && e.field==SF_SHUTDOWN_MINUTES)value=w.toolPendingShutdown;
+            else if(e.kind==TC_SLIDER && e.field==SF_CLOCK_HOUR)value=w.toolClockMinute/60;
+            else if(e.kind==TC_SLIDER && e.field==SF_CLOCK_MINUTE)value=w.toolClockMinute%60;
             else if(e.kind==TC_SLIDER && e.field==SF_CURSOR_SIZE)value=g_cursorSettings.runRadius;
             else if(e.kind==TC_SLIDER && e.field==SF_CROSSHAIR_WIDTH)value=g_cursorSettings.editLineWidth;
             else if(e.kind==TC_SLIDER && e.field==SF_TOOL_PAINT_RADIUS)value=g_globalPaintRadius;
@@ -12149,6 +12217,8 @@ static void tool_draw_extra(Window& w){
             char valueText[96];
             if(const auto* dyn=pm_blob_field(e.field)){
                 std::snprintf(valueText,sizeof(valueText),"%s",pm_plugin_controls::value_text(*dyn,value).c_str());
+            }else if(e.kind==TC_SLIDER && (e.field==SF_CLOCK_HOUR||e.field==SF_CLOCK_MINUTE)){
+                std::snprintf(valueText,sizeof(valueText),"%02d",int(value));
             }else if(e.kind==TC_SLIDER && e.field==SF_SHUTDOWN_MINUTES){
                 const int minutes=int(std::lround(value));
                 if(minutes<=0)std::snprintf(valueText,sizeof(valueText),"AUS");
@@ -12283,6 +12353,12 @@ static void tool_drag_update(Window& tool,float x){
         if(tool.toolLfoHandle==0)a->low=std::min(v,a->high);
         else a->high=std::max(v,a->low);
         return; // Basiswert bleibt unveraendert.
+    }
+    if(row.kind==TC_SLIDER && row.field==SF_CLOCK_HOUR){
+        tool.toolClockMinute=int(std::lround(value))*60+tool.toolClockMinute%60;return;
+    }
+    if(row.kind==TC_SLIDER && row.field==SF_CLOCK_MINUTE){
+        tool.toolClockMinute=tool.toolClockMinute/60*60+int(std::lround(value));return;
     }
     if(row.kind==TC_SLIDER && row.field==SF_SHUTDOWN_MINUTES){
         tool.toolPendingShutdown=std::clamp(int(std::lround(value)),0,600);return;
@@ -13185,6 +13261,7 @@ static void open_timeline_tool(Layer* chosen,int displayIdx){
         t->toolUiScale=uiScale;t->displayIdx=displayIdx;
         t->timelinePanel=true;t->timelineX=8.f;t->timelineY=8.f;
         t->toolPendingShutdown=g_shutdownConfiguredMinutes;
+        t->toolClockMinute=pm_clock_draft();
         t->toolMaxHeight=std::max(260,std::min(820,
             int((usable.h-75)/std::max(.75f,uiScale))));
         int physicalW=0,physicalH=0;SDL_GetWindowSize(win,&physicalW,&physicalH);
@@ -15026,30 +15103,21 @@ static void pie_execute(Window& w, PieAction a) {
     }
 
     case PA_SHUTDOWN_OPEN:
-        // Always show the saved default, not the remaining time: opening and
-        // accepting this slider must not accidentally shorten the next start.
-        g_pendingShutdownMinutes=g_shutdownConfiguredMinutes;
+        pie_push_items(w,SHUTDOWN_MODE_ITEMS,pie_count(SHUTDOWN_MODE_ITEMS));return;
+    case PA_SHUTDOWN_CLOCK:
+    case PA_SHUTDOWN_DURATION:
+        g_pendingShutdownClock=a==PA_SHUTDOWN_CLOCK;
+        g_pendingShutdownMinutes=g_pendingShutdownClock?pm_clock_draft():g_shutdownConfiguredMinutes;
         pie_push_slider(w,make_shutdown_slider());return;
+    case PA_SHUTDOWN_CANCEL:
+        g_pendingShutdownClock=false;g_pendingShutdownMinutes=0;
+        pie_push_items(w,SHUTDOWN_CONFIRM_ITEMS,pie_count(SHUTDOWN_CONFIRM_ITEMS));return;
     case PA_SHUTDOWN_CONFIRM_YES:
-        g_shutdownConfiguredMinutes=std::clamp(g_pendingShutdownMinutes,0,600);
-        if(!pm_shutdown::save_minutes(g_shutdownConfiguredMinutes))
-            fprintf(stderr,"[SYSTEM] WARNUNG: Abschaltzeit konnte nicht dauerhaft gespeichert werden.\n");
-        g_shutdownTimer.arm_minutes(g_shutdownConfiguredMinutes); // each confirmation restarts countdown
-        pm_shutdown_status_update();
-        if(g_pendingShutdownMinutes>0)
-            fprintf(stderr,"[SYSTEM] Automatisches Abschalten in %d Minuten aktiviert.\n",g_pendingShutdownMinutes);
-        else
-            fprintf(stderr,"[SYSTEM] Abschalt-Timer deaktiviert.\n");
+        if(!pm_apply_shutdown(g_pendingShutdownClock?pm_shutdown::Setting{0,g_pendingShutdownMinutes}:
+                              pm_shutdown::Setting{g_pendingShutdownMinutes,-1}))
+            SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER","Abschaltzeit konnte nicht gespeichert werden.",w.sdl);
         pie_close(w);return;
     case PA_SHUTDOWN_CONFIRM_NO:
-        // Discard pending change; keep the previous timer running.
-        pie_close(w);return;
-    case PA_SHUTDOWN_CANCEL:
-        g_shutdownTimer.cancel();
-        g_shutdownConfiguredMinutes=0;
-        if(!pm_shutdown::save_minutes(0))
-            fprintf(stderr,"[SYSTEM] WARNUNG: Timer-Deaktivierung konnte nicht gespeichert werden.\n");
-        fprintf(stderr,"[SYSTEM] Abschalt-Timer dauerhaft deaktiviert.\n");
         pie_close(w);return;
     case PA_UPDATE_OPEN:
     case PA_UPDATE_ROLLBACK: {
@@ -15343,16 +15411,12 @@ static void tool_dispatch(Window& tool,PieAction action){
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · AUTOSTART","Autostart konnte nicht geändert werden.",tool.sdl);
         return;
     }
-    if(action==PA_SHUTDOWN_CONFIRM_YES || action==PA_SHUTDOWN_CANCEL){
-        const int minutes=action==PA_SHUTDOWN_CANCEL?0:std::clamp(tool.toolPendingShutdown,0,600);
-        if(!pm_shutdown::save_minutes(minutes)){
+    if(action==PA_SHUTDOWN_CONFIRM_YES||action==PA_SHUTDOWN_CANCEL||action==PA_SHUTDOWN_CLOCK){
+        pm_shutdown::Setting setting{};
+        if(action==PA_SHUTDOWN_CONFIRM_YES)setting.duration=tool.toolPendingShutdown;
+        if(action==PA_SHUTDOWN_CLOCK)setting.clockMinute=tool.toolClockMinute;
+        if(!pm_apply_shutdown(setting))
             SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"MOPPER · SHUTDOWN","Abschaltzeit konnte nicht gespeichert werden.",tool.sdl);
-            return;
-        }
-        g_shutdownConfiguredMinutes=minutes;
-        g_shutdownTimer.arm_minutes(minutes);
-        tool.toolPendingShutdown=minutes;
-        pm_shutdown_status_update();
         return;
     }
     if(action==PA_HELP){
@@ -20021,7 +20085,7 @@ static void slider_update_from_mouse(Window& w, float mx, float my) {
     if(!w.pie.sliderDrag.accept(valid,t,safeT))return;
     t=safeT;
     if(s.field==SF_SHUTDOWN_MINUTES){
-        g_pendingShutdownMinutes=std::clamp(int(std::lround(t*600.f)),0,600);
+        g_pendingShutdownMinutes=std::clamp(int(std::lround(t*s.userMax)),0,int(s.userMax));
         return;
     }
 
@@ -21599,8 +21663,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
             } else {
                 const float dx=mx-w.pie.cx,dy=my-w.pie.cy;
                 if(pm_pie_arc::in_ring(dx,dy,w.pie.rIn,w.pie.rOut)){
-                    // Deutlich gekennzeichnetes AUS-Feld im freien Segment.
-                    // Nur ein ausdruecklicher Klick dort setzt den Timer auf 0.
+                    // Gap resets the draft to OFF or midnight. Confirmation is still required.
                     if(lv.sliders.size()==1 && lv.sliders[0].field==SF_SHUTDOWN_MINUTES)
                         g_pendingShutdownMinutes=0;
                     else if(pie_slider_off_hit(w,mx,my))pie_slider_set_off(w);
@@ -22125,7 +22188,7 @@ int main(int argc, char** argv) {
         g_statePath=g_sessionManager.current_path().string();
         fprintf(stderr,"[SESSION] Aktiv: %s (%s)\n",g_sessionManager.active_name.c_str(),g_statePath.c_str());
     }else g_statePath=stateFileOverride;
-    g_shutdownConfiguredMinutes=pm_shutdown::load_minutes();
+
     pm_load_pie_size();
     pm_load_pie_mode();
     pm_ui_scale_load();
@@ -22271,12 +22334,19 @@ int main(int argc, char** argv) {
     // Hauptprojektion und Editor sind jetzt dasselbe SDL-Fenster.
     // Fullscreen is the default (unless explicitly --windowed).
     SDL_ShowCursor(SDL_DISABLE);
-    // Countdown starts only when PiMapper has finished initializing the RUN view.
-    // Every launch gets the full configured duration, regardless of yesterday's timer.
-    g_shutdownTimer.arm_minutes(g_shutdownConfiguredMinutes);
-    if(g_shutdownTimer.active())
-        fprintf(stderr,"[SYSTEM] Gespeicherter Abschalt-Timer: %d Minuten ab Programmstart.\n",
-                g_shutdownConfiguredMinutes);
+    // A restart always starts a fresh duration or finds the next local time.
+    {
+        const auto setting=pm_shutdown::load_setting();
+        g_shutdownConfiguredMinutes=setting.duration;
+        if(setting.clockMinute>=0){
+            if(!g_shutdownTimer.arm_clock(setting.clockMinute))
+                fprintf(stderr,"[SYSTEM] Abschaltzeit nicht verfügbar.\n");
+        }else g_shutdownTimer.arm_minutes(setting.duration);
+        if(g_timelineTool){
+            g_timelineTool->toolPendingShutdown=setting.duration;
+            g_timelineTool->toolClockMinute=pm_clock_draft();
+        }
+    }
 
     {std::error_code ec;if(std::filesystem::exists(remote_enabled_path(),ec)&&pm_project::ready(g_sessionManager.project_root)){
         if(g_remote.start(".",(g_sessionManager.project_root/"remote-uploads").string(),!pm_project::is_default(g_sessionManager.project_root)))g_remote.qrVisible=false;
@@ -22334,7 +22404,7 @@ int main(int argc, char** argv) {
             g_remote.publish(remote_status_json(),SDL_GetTicks());
         }
         if(g_shutdownTimer.expired()){
-            g_shutdownTimer.cancel(); // exactly one attempt, even after an error
+            g_shutdownTimer.finish_attempt(); // exactly one attempt, even after an error
             fprintf(stderr,"[SYSTEM] Abschaltzeit erreicht; Projekt speichern und System herunterfahren.\n");
             for(auto& group:g_shaderModules)for(auto& entry:group.second)
                 if(auto m=entry.second.lock())save_module_paint_mask(*m);
@@ -22350,7 +22420,9 @@ int main(int argc, char** argv) {
 #endif
             if(rc!=0){
                 fprintf(stderr,"[SYSTEM] Abschalten fehlgeschlagen (Status %d).\n",rc);
-                SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
+                g_remotePowerMessage=shutdownError;
+                ++g_remotePowerRevision;
+                if(!g_remote.enabled||g_editMode)SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,
                     "MOPPER: Abschalten fehlgeschlagen",
                     shutdownError,
                     g_editor?g_editor->sdl:nullptr);
@@ -22626,7 +22698,7 @@ int main(int argc, char** argv) {
                         const auto& top=w->pie.stack.back();
                         if(top.kind==PK_SLIDER && top.sliders.size()==1 &&
                            top.sliders[0].field==SF_SHUTDOWN_MINUTES){
-                            g_pendingShutdownMinutes=std::clamp(g_pendingShutdownMinutes+delta,0,600);
+                            g_pendingShutdownMinutes=std::clamp(g_pendingShutdownMinutes+delta,0,g_pendingShutdownClock?1439:600);
                             break;
                         }
                     }

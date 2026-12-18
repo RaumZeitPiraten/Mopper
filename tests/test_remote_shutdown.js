@@ -1,0 +1,45 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const source=fs.readFileSync(require('node:path').join(__dirname,'../remote/app.js'),'utf8');
+const els=new Map(),commands=[];
+function $(key){
+  if(!els.has(key))els.set(key,{value:'',validity:{valid:true},addEventListener(e,fn){this[e]=fn;},setAttribute(k,v){this[k]=v;}});
+  return els.get(key);
+}
+let tick=0;
+const ctx={$,performance:{now:()=>tick},document:{},api:async(m,p,c)=>{commands.push(c)},alertText:assert.fail};
+vm.runInNewContext(source.slice(source.indexOf('// Local times arrive'),source.indexOf("$('#system-autostart').onclick")),ctx);
+const render=ctx.paintShutdown;
+let state={shutdownAt:'',shutdownNext:'',systemTime:'18.12.2026 21:00:00',systemZone:'CET UTC+01:00',
+    shutdownRevision:0,shutdownMinutes:120,shutdownRemaining:7200};
+const apply=$('#timer-apply'),clock=$('#shutdown-at'),status=$('#system-countdown');
+render(state);
+assert.equal($('#system-time').textContent,state.systemTime);
+assert.equal($('#system-zone').textContent,state.systemZone);
+assert.equal(status.textContent,'AUS IN 02:00:00');
+$('#mode-clock').onclick();
+assert.equal(commands.length,0);
+clock.value='19:45';clock.input();render(state);
+assert.equal(clock.value,'19:45');assert(!apply.disabled);
+apply.onclick();assert.equal(commands[0].op,'shutdownAt');assert.equal(commands[0].time,'19:45');
+render(state);assert(apply.disabled);
+state={...state,shutdownRevision:1,shutdownMinutes:0,shutdownAt:'19:45',shutdownNext:'19.12.2026 19:45 CET',shutdownRemaining:81900};
+render(state);
+assert(!apply.disabled);assert(status.textContent.includes(state.shutdownNext));
+assert(!$('#timer-clock').hidden);
+clock.value='00:00';clock.input();apply.onclick();
+assert.equal(commands[1].time,'00:00');
+render({...state,shutdownRevision:2,shutdownSaveFailed:true});
+assert.match($('#system-timer-feedback').textContent,/fehlgeschlagen/);
+assert(status.textContent.includes(state.shutdownNext));
+$('#timer-off').onclick();assert.equal(commands[2].minutes,0);
+state={...state,shutdownRevision:3,shutdownAt:'',shutdownNext:'',shutdownRemaining:0};
+render(state);
+assert($('#timer-off').disabled);assert.match(status.textContent,/deaktiviert/);
+$('#mode-duration').onclick();
+const slider=$('#system-timer');slider.value='30';slider.input();render(state);
+assert.equal(slider.value,'30');slider.change();
+assert.equal(commands[3].minutes,30);
+tick=5000;render(state);assert.match($('#system-timer-feedback').textContent,/Nicht bestätigt/);
+render(null);assert.equal($('#system-time').textContent,'—');assert(apply.disabled&&slider.disabled);
+render({shutdownMinutes:60,shutdownRemaining:3600});assert($('#mode-clock').disabled&&!slider.disabled);
+console.log('Remote shutdown modes, host time, acknowledgement, failure and disconnect OK');

@@ -681,6 +681,11 @@ def main():
                     enabled=data.get('enabled')
                     if type(enabled) is not bool: raise ValueError('autostart')
                     message=f'AST 1 {int(enabled)}'
+                elif op == 'shutdownAt':
+                    clock=data.get('time')
+                    if not isinstance(clock,str) or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]',clock):
+                        raise ValueError('local time')
+                    message=f'SDC 1 {int(clock[:2])*60+int(clock[3:])}'
                 elif op == 'shutdownTimer':
                     minutes=data.get('minutes')
                     if type(minutes) is not int or not 0<=minutes<=600: raise ValueError('timer')

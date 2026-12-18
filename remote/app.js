@@ -1437,30 +1437,116 @@ async function poll(){
     syncTimelineClock(s.timeline);
     if(padPointer===null&&rotPointer===null&&sizePointer===null)renderTransform(s);
     if(!focused && JSON.stringify(s.controls)!==window.lastControlsSig){window.lastControlsSig=JSON.stringify(s.controls);renderParams(s);}
-  }catch(e){paintDiagnostics(null);$('#global-fps').textContent='— FPS';$('#convert-refresh').disabled=true;updateButton.disabled=true;for(const button of profileButtons)button.disabled=true;timelineClock=null;connection.textContent='● '+(e.message==='Failed to fetch'?'OFFLINE':e.message);
+  }catch(e){paintShutdown(null);paintDiagnostics(null);$('#global-fps').textContent='— FPS';$('#convert-refresh').disabled=true;updateButton.disabled=true;for(const button of profileButtons)button.disabled=true;timelineClock=null;connection.textContent='● '+(e.message==='Failed to fetch'?'OFFLINE':e.message);
     connection.title='Keine Verbindung zum MOPPER-Rechner. WLAN/Hotspot und REMOTE in MOPPER prüfen.';
     $('#sources-all-off').disabled=true;$('#flashlight-mode').disabled=true;stopMotion();for(const section of sectionResets)$('#reset-'+section).disabled=true;
     connection.classList.remove('ok');paintKeyboard();$('#all-pause').disabled=true;modeButton.disabled=true;$('#system-reboot-button').disabled=true;$('#system-shutdown-button').disabled=true;$('#projector-test-pattern').disabled=true;$('#system-save').disabled=true;}
 }
-// 1.4: The slider is its own commit control. Stale state polls must not
-// snap it back to zero between the finger release and the native acknowledgement.
+// Local times arrive already formatted by the selected MOPPER, including via HUB.
+// Never use the phone's date or timezone for the deadline.
 const timerInput=$('#system-timer'),timerOutput=$('#system-timer-label');
 const timerLabel=min=>min<=0?'AUS':`${Math.floor(min/60)} h ${String(min%60).padStart(2,'0')} min`;
-let timerDragging=false,timerPending=null;
-const timerFeedback=$('#system-timer-feedback');
+const timerFeedback=$('#system-timer-feedback'),clockInput=$('#shutdown-at');
+const timerApply=$('#timer-apply'),timerOff=$('#timer-off');
+const durationMode=$('#mode-duration'),clockMode=$('#mode-clock');
+let timerDragging=false,timerPending=null,timerState=null,timerMode='',clockEdited=false;
+function selectTimerMode(mode){
+  timerMode=mode;
+  const clock=mode==='clock';
+  clockMode.setAttribute('aria-pressed',String(clock));
+  durationMode.setAttribute('aria-pressed',String(!clock));
+  $('#timer-duration').hidden=clock;
+  $('#timer-clock').hidden=!clock;
+  timerFeedback.textContent=clock?'':'Beim Loslassen übernehmen';
+}
+function lockTimerControls(){
+  const blocked=!timerState||!!timerPending||!!timerState.conversion?.busy||
+    ['installing','restarting'].includes(timerState.update?.phase);
+  durationMode.disabled=timerInput.disabled=blocked;
+  clockMode.disabled=clockInput.disabled=blocked||!timerState.systemTime;
+  timerApply.disabled=clockInput.disabled||!clockInput.value||!clockInput.validity.valid;
+  timerOff.disabled=blocked||!(timerState.shutdownAt||timerState.shutdownMinutes);
+}
+durationMode.onclick=()=>selectTimerMode('duration');
+clockMode.onclick=()=>selectTimerMode('clock');
+clockInput.addEventListener('input',()=>{
+  clockEdited=true;
+  timerFeedback.textContent='Noch nicht übernommen';
+  lockTimerControls();
+});
+async function setTimer(command){
+  if(!timerState||timerPending)return;
+  const pending={command,revision:timerState.shutdownRevision,at:performance.now()};
+  timerPending=pending;
+  lockTimerControls();
+  timerFeedback.textContent='Wird übernommen …';
+  try{await api('POST','/api/action',command);}
+  catch(e){
+    if(timerPending!==pending)return;
+    timerPending=null;
+    lockTimerControls();
+    timerFeedback.textContent='Einstellung nicht bestätigt';
+    alertText(e.message);
+  }
+}
+timerApply.onclick=()=>{if(!timerApply.disabled)setTimer({op:'shutdownAt',time:clockInput.value})};
+timerOff.onclick=()=>setTimer({op:'shutdownTimer',minutes:0});
 timerInput.addEventListener('input',()=>{
   timerDragging=true;
   timerOutput.textContent=timerLabel(Number(timerInput.value));
   timerFeedback.textContent='Beim Loslassen übernehmen';
 });
-timerInput.addEventListener('change',async()=>{
+timerInput.addEventListener('change',()=>{
   timerDragging=false;
-  const minutes=Number(timerInput.value);
-  timerPending={minutes,at:Date.now()};
-  timerFeedback.textContent='Wird übernommen …';
-  try{await api('POST','/api/action',{op:'shutdownTimer',minutes});}
-  catch(e){timerPending=null;timerFeedback.textContent='Fehler beim Einstellen';alertText(e.message);}
+  setTimer({op:'shutdownTimer',minutes:Number(timerInput.value)});
 });
+function paintShutdown(s){
+  const previous=timerState;
+  timerState=s;
+  $('#system-time').textContent=s?.systemTime||'—';
+  $('#system-zone').textContent=s?.systemZone||'';
+  const display=$('#system-countdown');
+  if(!s){
+    display.textContent='Keine Verbindung';
+    timerDragging=false;
+    timerPending=null;
+    timerFeedback.textContent='';
+    lockTimerControls();
+    return;
+  }
+  const remaining=Math.max(0,Number(s.shutdownRemaining)||0);
+  const countdown=[Math.floor(remaining/3600),Math.floor(remaining/60)%60,remaining%60]
+    .map(v=>String(v).padStart(2,'0')).join(':');
+  const finished=s.shutdownActive===false&&(s.shutdownAt||s.shutdownMinutes);
+  display.textContent=finished?'Timer abgelaufen · für den nächsten Start gespeichert':s.shutdownAt?`Nächste Abschaltung · ${s.shutdownNext}\nNoch ${countdown}`:
+    remaining?'AUS IN '+countdown:'Timer deaktiviert';
+  if(!timerMode||(!clockEdited&&!timerDragging&&!timerPending&&previous?.shutdownAt!==s.shutdownAt))
+    selectTimerMode(s.shutdownAt?'clock':'duration');
+  if(timerPending){
+    const {command,revision,at}=timerPending;
+    const updated=revision==null||s.shutdownRevision!==revision;
+    const match=command.op==='shutdownAt'?s.shutdownAt===command.time:
+      !s.shutdownAt&&Number(s.shutdownMinutes)===command.minutes;
+    if(updated&&s.shutdownSaveFailed){
+      timerPending=null;
+      timerFeedback.textContent='Speichern fehlgeschlagen · bisherige Einstellung bleibt aktiv';
+    }else if(updated&&match){
+      timerPending=null;
+      clockEdited=false;
+      timerFeedback.textContent=command.minutes===0?'Timer deaktiviert':'Übernommen';
+    }else if(performance.now()-at>4500){
+      timerPending=null;
+      timerFeedback.textContent='Nicht bestätigt · Einstellung prüfen';
+    }
+  }
+  if(!timerDragging&&!timerPending){
+    timerInput.value=String(s.shutdownMinutes||0);
+    timerOutput.textContent=timerLabel(Number(s.shutdownMinutes||0));
+    if(!clockEdited&&document.activeElement!==clockInput&&clockInput.value!==(s.shutdownAt||''))
+      clockInput.value=s.shutdownAt||'';
+  }
+  lockTimerControls();
+}
 $('#system-autostart').onclick=()=>{if(!state)return;const desired=!state.autostart;
   act({op:'autostart',enabled:desired});};
 $('#system-save').onclick=async()=>{if(!state)return;
@@ -1493,19 +1579,7 @@ function paintSystem(s){
   $('#system-info').textContent=`MOPPER ${s.version} · ${s.outputs} Ausgänge · ${s.sources.length} Quellen · ${Math.round(s.fps||0)} FPS`;
   const sw=$('#system-autostart');sw.classList.toggle('on',!!s.autostart);
   sw.setAttribute('aria-checked',String(!!s.autostart));
-  const remaining=Math.max(0,Number(s.shutdownRemaining)||0);
-  $('#system-countdown').textContent=remaining?`AUS IN ${Math.floor(remaining/3600)}:${String(Math.floor(remaining/60)%60).padStart(2,'0')}:${String(remaining%60).padStart(2,'0')}`:'AUS';
-  if(timerPending){
-    if(Number(s.shutdownMinutes)===timerPending.minutes){
-      timerPending=null;timerFeedback.textContent='Übernommen';
-    }else if(Date.now()-timerPending.at>4500){
-      timerPending=null;timerFeedback.textContent='Nicht übernommen – Verbindung prüfen';
-    }
-  }
-  if(!timerDragging && !timerPending && document.activeElement!==timerInput){
-    timerInput.value=String(s.shutdownMinutes||0);
-    timerOutput.textContent=timerLabel(Number(s.shutdownMinutes||0));
-  }
+  paintShutdown(s);
   $('#system-save').disabled=false;
   const powerLocked=powerSending||['installing','restarting'].includes(s.update?.phase);
   $('#system-reboot-button').disabled=powerLocked;

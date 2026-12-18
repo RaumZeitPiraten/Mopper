@@ -1,6 +1,5 @@
 #pragma once
-// PiMapper: persist shutdown duration between launches, not the running deadline.
-// Storing a duration rather than a timestamp ensures a fresh countdown on every start.
+// Exactly one setting per host account. Read original minutes= files unchanged.
 #include <filesystem>
 #include <fstream>
 #include <cstdlib>
@@ -16,23 +15,27 @@ inline std::filesystem::path settings_path() {
     if (home && *home) return std::filesystem::path(home)/".config"/"pimapper"/"shutdown-timer.conf";
     return {}; // No valid home directory: default to timer disabled.
 }
-inline int load_minutes() {
-    const auto file = settings_path();
-    if(file.empty()) return 0;
-    std::ifstream in(file);
+struct Setting {int duration=0,clockMinute=-1;};
+inline Setting load_setting(){
+    std::ifstream in(settings_path());
     std::string line;
-    if(!std::getline(in,line) || line.rfind("minutes=",0)!=0) return 0;
-    const std::string value=line.substr(8);
-    if(value.empty() || value.size()>3) return 0;
+    if(!std::getline(in,line))return {};
+    const bool clock=line.rfind("clockMinute=",0)==0;
+    if(!clock&&line.rfind("minutes=",0)!=0)return {};
+    const auto value=line.substr(clock?12:8);
+    if(value.empty()||value.size()>(clock?4u:3u))return {};
     int minutes=0;
     for(char c:value){
-        if(c<'0' || c>'9')return 0;
+        if(c<'0'||c>'9')return {};
         minutes=minutes*10+(c-'0');
     }
-    return (minutes>=0 && minutes<=600)?minutes:0;
+    if(clock&&minutes<1440)return {0,minutes};
+    if(!clock&&minutes<=600)return {minutes,-1};
+    return {};
 }
-inline bool save_minutes(int minutes){
-    if(minutes<0 || minutes>600)return false;
+inline bool save_setting(Setting setting){
+    if(setting.duration<0||setting.duration>600||setting.clockMinute< -1||
+       setting.clockMinute>=1440||(setting.clockMinute>=0&&setting.duration!=0))return false;
     const auto file = settings_path();
     if(file.empty())return false;
     std::error_code ec;
@@ -43,7 +46,8 @@ inline bool save_minutes(int minutes){
     {
         std::ofstream out(tmp,std::ios::trunc);
         if(!out)return false;
-        out<<"minutes="<<minutes<<'\n';
+        if(setting.clockMinute>=0)out<<"clockMinute="<<setting.clockMinute<<'\n';
+        else out<<"minutes="<<setting.duration<<'\n';
         out.close();
         if(!out.good()){
             std::filesystem::remove(tmp,ec);

@@ -1,11 +1,7 @@
-MOPPER 1.4.84 · Fernbedienung
+MOPPER 1.4.85 · Abschalten nach Uhrzeit
 
-Der neue Reiter ESP-NOW zeigt USB-Verbindung, Empfang, Versand, Fehler und die letzten fünf Ereignisse mit ID und Funktion. USB-Versand bestätigt keine Funkzustellung.
+Unter SYSTEM im Reiter der Fernbedienung siehst du die lokale Systemzeit, Zeitzone und den UTC-Abstand des ausgewählten MOPPERs. Wähle UHRZEIT, stelle z. B. 19:45 ein und tippe auf ÜBERNEHMEN. Die Remote zeigt das nächste Abschaltdatum und die Restzeit an.
 
-Mit den beiden Pfeilen neben ALL PAUSE kannst du Mapping-Änderungen rückgängig machen und wiederholen. Eine Ziehbewegung zählt als ein Schritt.
+MOPPER speichert die Uhrzeit für jeden Start. Ist sie bereits vorbei, wird der nächste Termin vorgemerkt. DAUER bleibt als Alternative verfügbar. TIMER AUS löscht die Einstellung dauerhaft.
 
-Unter SYSTEM stehen Empfehlungen und Leistungswarnungen bei der Konvertierung. Bei Warnungen wird der Reiter rot.
-
-Vollbild für die gesamte Remote über das Symbol neben der FPS-Anzeige. Tastatur und Tastenkürzel findest du unter SYSTEM.
-
-Unter SYSTEM kannst du das Konvertierungsprofil wählen und auf alle Videoquellen anwenden. Updates lassen sich am Handy prüfen und bestätigen. Vor dem Neustart speichert MOPPER die Session. Auf macOS umfasst die Installation den Neustart.
+Die Uhrzeit lässt sich auch im lokalen Systemmenü unter ABSCHALTEN einstellen. MOPPER muss zum Abschaltzeitpunkt laufen.

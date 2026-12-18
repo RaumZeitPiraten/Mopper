@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.85
+
+- Persist a local shutdown time as an alternative to the existing countdown. Resolve the next occurrence on the host at every start.
+- Show the selected device's local date, time, zone, UTC offset, next shutdown and remaining time in Remote System. Support clock settings through HTTP, WebSocket and local controls.
+- Preserve existing duration settings and confirm changes only after storage succeeds.
+
 ## 1.4.84
 
 - Add a read-only ESP-NOW tab to the remote with serial connection status, RX/TX counters, errors and recent events including discovery packets.

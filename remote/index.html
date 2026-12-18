@@ -84,8 +84,23 @@
 <div class="sys-row"><span>TASTENKÜRZEL <small>Externe Tastatur</small></span><button id="keyboard-toggle" type="button" aria-pressed="false" disabled title="MOPPER-Tastenkürzel aktivieren">⌨ TASTATUR AUS</button></div>
 <details id="keyboard-help" class="keyboard-help"><summary>TASTENKÜRZEL</summary><p><b>E</b> EDIT/RUN · <b>Leertaste</b> ALL PAUSE · <b>X</b> GRID · <b>Tab / Shift+Tab</b> Quelle wechseln · <b>V</b> AN/AUS · <b>1–4</b> Ecke wählen · <b>Pfeile / Shift+Pfeile</b> Ecke justieren · <b>R</b> Bewegung resetten · <b>Strg+Z / Strg+Shift+Z</b> Mapping rückgängig/wiederholen · <b>Strg+S</b> speichern · <b>O / L / P</b> Projektoren / Zeitleiste / Parameter · <b>F</b> Projektor-Vollbild · <b>K</b> Simulation neu starten · <b>Esc</b> Tastatur ausschalten.</p><p>Weitere lokale Kürzel für Plugin-Modi (z. B. T, M, S, F3–F11 je nach Plugin und Browser). Texteingaben und Browser-Systemkürzel bleiben normal bedienbar. Keine Systemtasten oder Desktop-Dateidialoge.</p><span id="keyboard-feedback" role="status"></span></details>
 <div class="sys-row"><span>AUTOSTART <small>Bei der Anmeldung</small></span><button type="button" id="system-autostart" class="mac-switch" role="switch" aria-checked="false"><span class="mac-switch-thumb"></span></button></div>
-<div class="sys-row sys-timer"><span>AUSSCHALTTIMER <small id="system-countdown">AUS</small></span><div class="sys-duration"><input id="system-timer" type="range" min="0" max="600" step="15" value="0"><output id="system-timer-label">AUS</output></div></div>
-<div id="system-timer-feedback" class="sys-timer-feedback" aria-live="polite">Beim Loslassen übernehmen</div>
+<div class="sys-row sys-timer">
+  <div class="device-clock"><span>SYSTEMZEIT · MOPPER</span><strong id="system-time">—</strong><small id="system-zone"></small></div>
+  <div class="timer-header"><span>ABSCHALTTIMER</span><button type="button" class="sys-apply" id="timer-off" disabled>TIMER AUS</button></div>
+  <div id="system-countdown">—</div>
+  <div id="timer-modes" role="group" aria-label="Abschaltzeit einstellen">
+    <button id="mode-duration" type="button" aria-pressed="true" disabled>DAUER</button>
+    <button id="mode-clock" type="button" aria-pressed="false" disabled>UHRZEIT</button>
+  </div>
+  <div class="sys-duration" id="timer-duration"><input id="system-timer" type="range" min="0" max="600" step="15" value="0" aria-label="Dauer in Minuten" disabled><output id="system-timer-label" for="system-timer">AUS</output></div>
+  <div id="timer-clock" hidden>
+    <label for="shutdown-at">Abschalten um</label>
+    <input type="time" step="60" id="shutdown-at" required disabled>
+    <button type="button" class="sys-apply" id="timer-apply" disabled>ÜBERNEHMEN</button>
+    <div class="sys-note">Bei jedem Start gilt die Ortszeit dieses MOPPERs. Ist die Uhrzeit vorbei, gilt der nächste Tag.</div>
+  </div>
+</div>
+<div id="system-timer-feedback" class="sys-timer-feedback" role="status"></div>
 <div class="sys-row"><span>SESSION <small>Aktuelle Szene auf dem Hauptrechner</small></span><button type="button" id="system-save" class="sys-apply">SPEICHERN</button></div>
 <div class="sys-row"><span>RECHNER <small>Session wird vor der Systemaktion gespeichert</small></span></div>
 <div class="system-power-actions"><button type="button" id="system-reboot-button" disabled>NEUSTART</button><button type="button" id="system-shutdown-button" disabled>HERUNTERFAHREN</button></div>
