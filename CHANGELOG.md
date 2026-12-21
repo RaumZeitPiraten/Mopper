@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.4.87
+
+- Accept authenticated setPi ID 252 FN80/81 shutdown requests from the existing meshLINK serial reader. Share the persistent meshPi replay database and save the session before shutdown.
+- Add a midtone adjustment with a soft luminance window and neutral default for existing sessions.
+- Share the still-frame search with the Remote timeline and reset individual image and plugin sliders by tapping their labels.
+
 ## 1.4.86
 
 - Show browser clock drift and offer manual time sync for individual or paired online Linux hosts. Zone changes are separate.

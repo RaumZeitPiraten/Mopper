@@ -886,13 +886,16 @@ def main():
                         if not math.isfinite(value) or not -1e9<value<1e9:
                             raise ValueError('LFO value')
                         message=f'LFR {group} {name} {which} {value:.7g}'
-                elif op in ('set', 'image'):
+                elif op in ('set', 'image', 'resetParam'):
                     name = data.get('name', '')
-                    if not isinstance(name, str) or not (re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,63}', name) or (op == 'set' and re.fullmatch(r'blob_[a-z][a-z0-9-]{0,47}', name))):
+                    if not isinstance(name, str) or not (re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]{0,63}', name) or (op in ('set','resetParam') and re.fullmatch(r'blob_[a-z][a-z0-9-]{0,47}', name))):
                         raise ValueError('parameter')
-                    value = float(data['value'])
-                    if not -1e9 < value < 1e9: raise ValueError('value')
-                    message = f'{"IMG" if op == "image" else "SET"} {group} {name} {value:.7g}'
+                    if op == 'resetParam':
+                        message=f'RSP {group} {name}'
+                    else:
+                        value = float(data['value'])
+                        if not -1e9 < value < 1e9: raise ValueError('value')
+                        message = f'{"IMG" if op == "image" else "SET"} {group} {name} {value:.7g}'
                 else:
                     raise ValueError('invalid op')
                 if message.startswith(('TRF ', 'OCP ', 'OWP ')) and 'gesture' in data:

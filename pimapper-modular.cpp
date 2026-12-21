@@ -253,6 +253,7 @@ static const char* FS_SRC =
     "uniform float uIsYUV;\n"
     "uniform float uBrightness;\n"
     "uniform float uContrast;\n"
+    "uniform float uMidtones;\n"
     "uniform float uHighlights;\n"
     "uniform float uSaturation;\n"
     "uniform float uInvert;\n"
@@ -427,6 +428,13 @@ static const char* FS_SRC =
     "  }\n"
     // Lichter: luminance-weighted gain; protect shadows and preserve hue.
     "  if(uHighlights > 0.0) { float lum=dot(c.rgb,vec3(0.2126,0.7152,0.0722)); float peak=max(c.r,max(c.g,c.b)); float gain=1.0+uHighlights*smoothstep(0.15,0.65,lum); c.rgb *= min(gain,1.0/max(peak,0.0001)); }\n"
+    // Luminance window with zero gain below 15% and above 85%.
+    "  if(uMidtones != 0.0){\n"
+    "    float y=dot(c.rgb,vec3(0.2126,0.7152,0.0722));\n"
+    "    float band=smoothstep(0.15,0.5,y)*(1.0-smoothstep(0.5,0.85,y));\n"
+    "    float peak=max(c.r,max(c.g,c.b));\n"
+    "    c.rgb *= min(1.0+0.15*uMidtones*band/max(y,0.001),1.0/max(peak,0.001));\n"
+    "  }\n"
     // Gamma-Lift (Schwarz bleibt Schwarz)
     "  if(uBrightness > 0.0) c.rgb = pow(max(c.rgb,vec3(0.0)), vec3(1.0 / (1.0 + uBrightness)));\n"
     "  else if(uBrightness < 0.0) c.rgb *= max(0.0, 1.0 + uBrightness);\n"
@@ -1055,6 +1063,7 @@ struct Layer {
     double       lumaSoftness = 0.06;  // 0..0.5, 0 fast harte Kante
     double       lumaBlack = 0.0;  // Luma Schwarzpunkt: Grau nach Schwarz im Key
     double       lumaWhite = 1.0;  // Luma Weisspunkt: nur Key-Luminanz betroffen
+    double       midtones = 0.0;
     double       highlights = 0.0;     // 0..3, shadow-protected gain
     double       contrast = 0.0;       // -1..1, 0 neutral
     double       brightness = 0.0;     // -1..1, 0 neutral, positive Gamma-Lift
@@ -1177,7 +1186,7 @@ enum SliderField { SF_PLAYTIME, SF_PLAYTIME_START, SF_FADE_IN, SF_FADE_OUT, SF_B
                    SF_BLOB_DENSITY, SF_BLOB_ANALYSIS_SCALE, SF_BLOB_MAX_FPS,
                    SF_BLOB_QUALITY, SF_BLOB_WORM_LENGTH, SF_BLOB_WORM_SPEED, SF_BLOB_WORM_COUNT, SF_BLOB_WORM_CONNECT, SF_BLOB_WORM_RANDOM, SF_BLOB_WORM_TAPER, SF_BLOB_WORM_BRANCH, SF_BLOB_WORM_GROW, SF_SHUTDOWN_MINUTES, SF_CURSOR_SIZE, SF_CROSSHAIR_WIDTH,
                    SF_TOOL_PAINT_RADIUS, SF_TOOL_PAINT_OPACITY, SF_TOOL_PAINT_FEATHER,
-                   SF_TOOL_START_RADIUS, SF_CONTRAST, SF_HIGHLIGHTS, SF_CLOCK_HOUR, SF_CLOCK_MINUTE,
+                   SF_TOOL_START_RADIUS, SF_CONTRAST, SF_HIGHLIGHTS, SF_MIDTONES, SF_CLOCK_HOUR, SF_CLOCK_MINUTE,
                    // Einflussfelder MUESSEN am Ende stehen: SF_INF_THRESHOLD ist
                    // die untere Grenze fuer die Einfluss-Invalidierung.
                    SF_DYN_BLOB_BASE=1000, SF_INF_THRESHOLD=1100, SF_INF_STRENGTH, SF_INF_SOFTNESS, SF_INF_PERSISTENCE };
@@ -1671,7 +1680,7 @@ struct Window {
     GLint uBlurCache=-1,uBlurCached=-1,uBlurPrepass=-1,uBlurStep=-1,uBlurSigma=-1;
     GLuint        program = 0;
     GLint         uTex = -1, uTexU = -1, uTexV = -1, uIsYUV = -1;
-    GLint         uBrightness = -1, uContrast = -1, uHighlights = -1, uSaturation = -1;
+    GLint         uBrightness = -1, uContrast = -1, uHighlights = -1, uMidtones = -1, uSaturation = -1;
     GLint         uInvert = -1, uAlpha = -1, uBlur = -1, uBlurMip = -1;
     GLint         uLumaMode = -1, uLumaThreshold = -1, uLumaSoftness = -1;
     GLint         uLumaBlack = -1, uLumaWhite = -1;
@@ -2079,6 +2088,48 @@ static std::string find_serial_port() {
 }
 
 // Eine Verbindung bedienen bis Fehler/Abzug. Gibt false zurueck bei Abzug.
+static std::atomic<bool> g_meshPiShutdown{false};
+// One collector per port session. Only the six payload bytes enter the verifier.
+struct MeshPiReceiver {
+    struct Pending {std::string nonce;uint32_t tick;};
+    std::vector<Pending> pending;
+    std::string lastAccepted;
+    static std::string hex(const pm_meshlink::Packet& packet){
+        static const char digits[]="0123456789abcdef";
+        std::string out;
+        for(int i=2;i<8;i++){out+=digits[packet[i]>>4];out+=digits[packet[i]&15];}
+        return out;
+    }
+    void receive(const pm_meshlink::Packet& packet,uint32_t now){
+        if(packet[0]!=252||(packet[1]!=80&&packet[1]!=81))return;
+        pending.erase(std::remove_if(pending.begin(),pending.end(),
+            [now](const Pending& p){return now-p.tick>=5000u;}),pending.end());
+        const auto data=hex(packet);
+        if(packet[1]==80){
+            for(auto& p:pending)if(p.nonce==data){p.tick=now;return;}
+            if(pending.size()<32)pending.push_back({data,now});
+            return;
+        }
+        if(data==lastAccepted||pending.empty()||access("/etc/meshpi/meshPi.key",R_OK)!=0)return;
+        // No shell, no secret in arguments. Only the verifier's explicit success code counts.
+        const char* python="/usr/bin/python3";
+#ifdef __APPLE__
+        if(access("./bin/python3",X_OK)==0)python="./bin/python3";
+#endif
+        const char* args[37]={python,"-I","./meshpi_verify.py",data.c_str()};
+        size_t i=4;
+        for(const auto& p:pending)args[i++]=p.nonce.c_str();
+        const pid_t pid=fork();
+        if(pid==0){execv(args[0],const_cast<char* const*>(args));_exit(127);}
+        if(pid<0)return;
+        int status=0;pid_t result;
+        do{result=waitpid(pid,&status,0);}while(result<0&&errno==EINTR);
+        if(result==pid&&WIFEXITED(status)&&WEXITSTATUS(status)==42){
+            lastAccepted=data;
+            g_meshPiShutdown.store(true);
+        }
+    }
+};
 static void serial_session(int fd) {
     struct termios tio;
     if(tcgetattr(fd,&tio)<0) {
@@ -2115,6 +2166,7 @@ static void serial_session(int fd) {
     {std::lock_guard<std::mutex> lock(g_espMtx);esp_clear_tx_locked();}
     std::string lineBuf, tx;
     pm_meshlink::Parser meshParser;
+    MeshPiReceiver meshPi;
     const uint32_t connectedAt=SDL_GetTicks();
     uint32_t lastPing=connectedAt-2000u,lastPong=connectedAt;
     int pendingId=-1;
@@ -2191,8 +2243,11 @@ static void serial_session(int fd) {
                 pm_meshlink::Packet packet;
                 if(meshParser.feed(c,SDL_GetTicks(),packet)){
                     const int id=packet[0],fn=packet[1],fade=pm_meshlink::fade(packet);
+                    const bool control=id==252&&(fn==80||fn==81);
+                    if(control)meshPi.receive(packet,SDL_GetTicks());
                     std::lock_guard<std::mutex> lock(g_espMtx);
-                    g_remoteTraffic.add(pm_esp::Kind::Rx,id,packet[2],SDL_GetTicks(),fn,true);
+                    g_remoteTraffic.add(pm_esp::Kind::Rx,id,control?0:packet[2],SDL_GetTicks(),fn,true);
+                    if(control)continue;
                     if(fn==pm_meshlink::query_fn){
                         g_videoReplies.query(id,SDL_GetTicks());
                         continue;
@@ -2445,6 +2500,7 @@ static double layer_get(Layer& l, SliderField f) {
     case SF_MIC_THRESHOLD:  return l.micThreshold>=0.f ? l.micThreshold : g_micThreshold;
     case SF_BRIGHTNESS:     return l.brightness;
     case SF_CONTRAST:       return l.contrast;
+    case SF_MIDTONES:       return l.midtones;
     case SF_HIGHLIGHTS:     return l.highlights;
     case SF_SATURATION:     return l.saturation;
     case SF_BLUR_STRENGTH:  return l.blurStrength;
@@ -2492,6 +2548,7 @@ static void layer_set(Layer& l, SliderField f, double v) {
     case SF_FADE_IN:        l.fadeIn = v; break;
     case SF_FADE_OUT:       l.fadeOut = v; break;
     case SF_MIC_THRESHOLD:  l.micThreshold = std::clamp(float(v),.01f,.4f); l.micAbove=false; break;
+    case SF_MIDTONES:       l.midtones=std::clamp(v,-1.0,1.0); break;
     case SF_HIGHLIGHTS:     l.highlights=std::clamp(v,0.0,3.0); break;
     case SF_CONTRAST:       l.contrast = std::abs(v)<.012?0.0:std::clamp(v,-1.0,1.0); break;
     case SF_BRIGHTNESS:     l.brightness = std::abs(v)<.012?0.0:std::clamp(v,-1.0,1.0); break;
@@ -5742,7 +5799,7 @@ static bool save_state(const std::string& path, bool quiet = false) {
             f << " " << l->playtimeStart;
             f << " " << l->espMask;
             for (float uv : l->sourceUV) f << " " << uv;
-            f << " " << l->sourceRotationDeg << " " << l->contrast << " " << l->highlights;
+            f << " " << l->sourceRotationDeg << " " << l->contrast << " " << l->highlights << " " << l->midtones;
             f << "\n";
             f << "I " << int(l->influence.mode) << " " << l->influence.color
               << " " << l->influence.threshold << " " << l->influence.strength
@@ -6171,14 +6228,14 @@ static bool load_state(const std::string& path, bool startWindowed) {
             double ptStart=0;
             float crop[4] = {0.f,0.f,1.f,1.f};
             float rotation = 0.f;
-            double contrast=0.0, highlights=0.0;
+            double contrast=0.0, highlights=0.0, midtones=0.0;
             int n = sscanf(rest.c_str(),
                 " %f %f %f %f %f %f %f %f %d %d %d %d %d %d %lf %lf %lf %lf %lf %lf"
-                " %lf %lf %lf %lf %lf %f %f %f %f %f %lf %lf",
+                " %lf %lf %lf %lf %lf %f %f %f %f %f %lf %lf %lf",
                 &xs[0],&xs[1],&xs[2],&xs[3],&xs[4],&xs[5],&xs[6],&xs[7],
                 &blend, &mode, &vis, &fx, &fy, &pp, &pt, &fi, &fo, &br, &inv, &sat,
                 &m1, &m2, &m3, &m4, &m5,
-                &crop[0], &crop[1], &crop[2], &crop[3], &rotation, &contrast, &highlights);
+                &crop[0], &crop[1], &crop[2], &crop[3], &rotation, &contrast, &highlights, &midtones);
             if (n >= 14) {
                 for (int i = 0; i < 4; i++) {
                     l->corners[i].x = xs[i*2];
@@ -6217,6 +6274,7 @@ static bool load_state(const std::string& path, bool startWindowed) {
                 if (isV12 && n >= 30 && std::isfinite(rotation) && std::fabs(rotation) <= 36000.f)
                     l->sourceRotationDeg = std::remainder(rotation,360.f);
                 if(n>=31 && std::isfinite(contrast))l->contrast=std::clamp(contrast,-1.0,1.0);
+                if(n>=33 && std::isfinite(midtones))l->midtones=std::clamp(midtones,-1.0,1.0);
                 if(n>=32 && std::isfinite(highlights))l->highlights=std::clamp(highlights,0.0,3.0);
                 l->userMoved = true; l->aspectSet = true;
                 // ESP-armed layers intentionally start hidden. Log the reason;
@@ -7084,7 +7142,13 @@ static std::vector<SliderArc> make_brightness_sliders() {
     SliderArc c=s;c.label="KONTRAST";c.field=SF_CONTRAST;
     c.startAngle=5*PI/6.f;c.color[0]=.4f;c.color[1]=.9f;c.color[2]=1.f;
     SliderArc h=s;h.label="LICHTER";h.field=SF_HIGHLIGHTS;h.startAngle=3*PI/2.f;h.userMin=0;h.userMax=3;h.bipolar=false;
-    return { s,c,h };
+    SliderArc m=s;m.label="MITTEN";m.field=SF_MIDTONES;m.color[0]=.6f;m.color[2]=1.f;
+    std::vector<SliderArc> arcs{s,c,h,m};
+    for(size_t i=0;i<arcs.size();++i){
+        arcs[i].startAngle=PI/6.f+float(i)*PI/2.f;
+        arcs[i].sweepAngle=PI/3.f;
+    }
+    return arcs;
 }
 static std::vector<SliderArc> make_saturation_sliders() {
     const float PI = 3.14159265f;
@@ -7321,7 +7385,7 @@ static bool pie_item_is_active(const Window& w, PieAction action) {
         l=w.layers[w.activeLayer];
     if(auto* c=pm_blob_action(action))return l && pm_blob_active(*l) && c->toggle() && pm_blob_value(*l,*c)>=.5;
     constexpr double eps=1.e-5;
-    const bool haveFx=l && (std::abs(l->brightness)>eps || l->highlights>eps || std::abs(l->contrast)>eps || std::abs(l->saturation)>eps ||
+    const bool haveFx=l && (std::abs(l->brightness)>eps || l->highlights>eps || std::abs(l->midtones)>eps || std::abs(l->contrast)>eps || std::abs(l->saturation)>eps ||
           l->invert>.5 || l->blurStrength>eps || l->lumaMode!=0 || l->blend!=BM_NORMAL);
     switch(action) {
     case PA_PIE_MODE_TOGGLE:return true; // top switch uses the selected accent in both modes
@@ -7330,7 +7394,7 @@ static bool pie_item_is_active(const Window& w, PieAction action) {
     case PA_OPEN_BLEND:        return l && l->blend!=BM_NORMAL;
     case PA_OPEN_LUMA:         return l && l->lumaMode!=0;
     case PA_OPEN_BLUR:         return l && l->blurStrength>eps;
-    case PA_OPEN_BRIGHTNESS:   return l && (std::abs(l->brightness)>eps || l->highlights>eps || std::abs(l->contrast)>eps);
+    case PA_OPEN_BRIGHTNESS:   return l && (std::abs(l->brightness)>eps || l->highlights>eps || std::abs(l->midtones)>eps || std::abs(l->contrast)>eps);
     case PA_OPEN_SATURATION:   return l && std::abs(l->saturation)>eps;
     case PA_TOGGLE_INVERT:     return l && l->invert>.5;
     case PA_OPEN_PARAM:        return w.paramPanel;
@@ -9237,7 +9301,7 @@ static bool map_source_to_output(const Layer& origin,Window& out,bool fullScreen
         copy->manualPauseSince=origin.manualPauseSince;
     }
     copy->blend=origin.blend;copy->flipX=origin.flipX;copy->flipY=origin.flipY;
-    copy->highlights=origin.highlights;copy->brightness=origin.brightness;copy->contrast=origin.contrast;copy->saturation=origin.saturation;
+    copy->midtones=origin.midtones;copy->highlights=origin.highlights;copy->brightness=origin.brightness;copy->contrast=origin.contrast;copy->saturation=origin.saturation;
     if(fullScreen){
         copy->corners[0]={0.f,0.f};copy->corners[1]={float(out.width),0.f};
         copy->corners[2]={float(out.width),float(out.height)};
@@ -9856,7 +9920,7 @@ static void remote_reset_source(Layer& chosen,const std::string& section){
                 }
                 l->userMoved=true;l->flipX=l->flipY=false;
             }else if(section=="params"){
-                l->highlights=l->brightness=l->contrast=l->saturation=l->invert=0.;l->blend=BM_NORMAL;
+                l->midtones=l->highlights=l->brightness=l->contrast=l->saturation=l->invert=0.;l->blend=BM_NORMAL;
                 l->blurStrength=l->maskInset=l->maskRound=l->maskSoft=0.;
                 l->lumaMode=0;l->lumaThreshold=.20;l->lumaSoftness=.06;
                 if(pm_blob_active(*l))for(const auto& c:pm_blob_controls())pm_blob_set(*l,c,c.initial);
@@ -9880,6 +9944,13 @@ static bool remote_save_project();
 static void remote_keyboard_command(std::istream& in);
 static bool remote_conversion_busy();
 static std::string remote_conversion_json();
+static void reset_module_slider(ShaderModule& m,const ModuleControl& c){
+    if(c.step<=0||c.maximum<=c.minimum)return;
+    if(auto* lf=module_lfo(m,c.param)){
+        lf->source=0;lf->low=c.minimum;lf->high=c.maximum;
+    }
+    module_set_parameter(m,c.param,param_snap(c,c.initial));
+}
 static void remote_command(const std::string& cmd){
     std::istringstream iss(cmd);
     std::string verb;uint64_t group=0;
@@ -10297,7 +10368,7 @@ static void remote_command(const std::string& cmd){
         std::string name,extra;
         double value=0;
         if(!(iss>>name>>value) || (iss>>extra) || !std::isfinite(value))return;
-        if(!(((name=="brightness" || name=="contrast") && value>=-1 && value<=1) ||
+        if(!(((name=="brightness" || name=="contrast" || name=="midtones") && value>=-1 && value<=1) ||
              (name=="highlights" && value>=0 && value<=3) ||
              (name=="saturation" && value>=-1 && value<=1) ||
              (name=="invert" && (value==0||value==1)) ||
@@ -10315,6 +10386,7 @@ static void remote_command(const std::string& cmd){
         for(Window* owner:g_windows)if(!owner->isOverviewTool)
             for(Layer* other:owner->layers)if(other->sourceGroup==group){
                 if(name=="brightness")other->brightness=value;
+                else if(name=="midtones")other->midtones=value;
                 else if(name=="highlights")other->highlights=value;
                 else if(name=="contrast")other->contrast=value;
                 else if(name=="saturation")other->saturation=value;
@@ -10361,6 +10433,17 @@ static void remote_command(const std::string& cmd){
             if(which=="low")a->low=std::min(value,a->high);
             else a->high=std::max(value,a->low);
             // Range drags use the ordinary session autosave, not per-frame IO.
+        }
+        return;
+    }
+    if(verb=="RSP"){
+        std::string name,extra;
+        if(!(iss>>name)||(iss>>extra))return;
+        if(pm_blob_active(*l)&&name.rfind("blob_",0)==0){
+            for(const auto& c:pm_blob_controls())if(name=="blob_"+c.id){pm_blob_set(*l,c,c.initial);break;}
+        }else if(l->shaderModule){
+            auto& m=*l->shaderModule;
+            for(const auto& c:m.controls)if(name==c.param){reset_module_slider(m,c);break;}
         }
         return;
     }
@@ -10644,6 +10727,7 @@ static std::string remote_status_json(){
     Layer* imageLayer=remote_find_source(selected);
     if(imageLayer){
         out<<"{\"id\":\"brightness\",\"kind\":\"image\",\"label\":\"HELLIGKEIT\",\"min\":-1,\"max\":1,\"step\":0.01,\"value\":"<<imageLayer->brightness<<",\"lfo\":false},";
+        out<<"{\"id\":\"midtones\",\"kind\":\"image\",\"label\":\"MITTEN\",\"min\":-1,\"max\":1,\"step\":0.01,\"value\":"<<imageLayer->midtones<<",\"lfo\":false},";
         out<<"{\"id\":\"highlights\",\"kind\":\"image\",\"label\":\"LICHTER\",\"min\":0,\"max\":3,\"step\":0.01,\"value\":"<<imageLayer->highlights<<",\"lfo\":false},";
         out<<"{\"id\":\"contrast\",\"kind\":\"image\",\"label\":\"KONTRAST\",\"min\":-1,\"max\":1,\"step\":0.01,\"value\":"<<imageLayer->contrast<<",\"lfo\":false},";
         out<<"{\"id\":\"saturation\",\"kind\":\"image\",\"label\":\"SAETTIGUNG\",\"min\":-1,\"max\":1,\"step\":0.01,\"value\":"<<imageLayer->saturation<<",\"lfo\":false}";
@@ -11601,6 +11685,7 @@ static std::vector<ToolControl> tool_controls(const Window& w){
         if(heading(TG_ADJUST,"BILDANPASSUNG")){
             if(hasLayer){
                 slider("HELLIGKEIT",SF_BRIGHTNESS,-1,1);
+                slider("MITTEN",SF_MIDTONES,-1,1);
                 slider("LICHTER",SF_HIGHLIGHTS,0,3);
                 slider("KONTRAST",SF_CONTRAST,-1,1);
                 slider("SÄTTIGUNG",SF_SATURATION,-1,1);
@@ -12441,6 +12526,22 @@ static bool tool_extra_mouse_down(Window& w,float mx,float my){
             return true;
         }
         if(e.kind==TC_SLIDER || e.kind==TC_MODULE){
+            // Only the caption above the track resets a parameter.
+            if(my<y+16.f && mx<=e.x+8.f+ui_text_width(.95f,e.label.c_str())){
+                if(Layer* l=timeline_layer(w)){
+                    if(e.kind==TC_MODULE && l->shaderModule && e.id>=0 &&
+                       e.id<int(l->shaderModule->controls.size()) &&
+                       mx<tool_inline_track(e,true).x+tool_inline_track(e,true).w){
+                        reset_module_slider(*l->shaderModule,l->shaderModule->controls[e.id]);return true;
+                    }
+                    if(e.kind==TC_SLIDER && (pm_blob_field(e.field)||e.field==SF_BRIGHTNESS||
+                       e.field==SF_CONTRAST||e.field==SF_HIGHLIGHTS||e.field==SF_MIDTONES||
+                       e.field==SF_SATURATION||e.field==SF_LUMA_THRESHOLD||e.field==SF_LUMA_SOFTNESS||
+                       e.field==SF_LUMA_BLACK||e.field==SF_LUMA_WHITE||e.field==SF_MASK_INSET||e.field==SF_MASK_SOFTNESS)){
+                        layer_set(*l,e.field,pie_slider_neutral(e.field));return true;
+                    }
+                }
+            }
             if(e.kind==TC_MODULE){
                 if(Layer* l=timeline_layer(w))if(l->shaderModule && e.id>=0 &&
                    e.id<int(l->shaderModule->controls.size())){
@@ -15321,7 +15422,7 @@ static void pie_execute(Window& w, PieAction a) {
             }
             act->flipX = act->flipY = false;
             act->mode = LM_SCALE;
-            act->highlights=0; act->contrast = 0; act->brightness = 0; act->saturation = 0; act->invert = 0;
+            act->midtones=act->highlights=0; act->contrast = 0; act->brightness = 0; act->saturation = 0; act->invert = 0;
             act->fadeIn = 0; act->fadeOut = 0;
             act->playtimeMax = 0;
             act->maskInset = act->maskRound = act->maskSoft = 0;
@@ -15671,6 +15772,7 @@ static void ensure_window_shader(Window& w) {
     w.uIsYUV      = gl_GetUniformLocation(w.program, "uIsYUV");
     w.uBrightness = gl_GetUniformLocation(w.program, "uBrightness");
     w.uContrast = gl_GetUniformLocation(w.program, "uContrast");
+    w.uMidtones = gl_GetUniformLocation(w.program, "uMidtones");
     w.uHighlights = gl_GetUniformLocation(w.program, "uHighlights");
     w.uSaturation = gl_GetUniformLocation(w.program, "uSaturation");
     w.uInvert     = gl_GetUniformLocation(w.program, "uInvert");
@@ -16396,7 +16498,7 @@ static bool overview_draw_live_texture(Window& editor, const CanvasBox& b) {
         gl_UseProgram(editor.program);
         gl_Uniform1i(editor.uTex,0);
         gl_Uniform1f(editor.uIsYUV,0.f);
-        gl_Uniform1f(editor.uBrightness,0.f);gl_Uniform1f(editor.uContrast,0.f);gl_Uniform1f(editor.uHighlights,0.f);
+        gl_Uniform1f(editor.uBrightness,0.f);gl_Uniform1f(editor.uContrast,0.f);gl_Uniform1f(editor.uHighlights,0.f);gl_Uniform1f(editor.uMidtones,0.f);
         gl_Uniform1f(editor.uSaturation,0.f);
         gl_Uniform1f(editor.uInvert,0.f);
         gl_Uniform1f(editor.uAlpha,1.f);
@@ -17876,7 +17978,7 @@ static void overview_draw(Window& w) {
             glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
             gl_UseProgram(w.program);
             gl_Uniform1i(w.uTex,0);gl_Uniform1i(w.uTexU,1);gl_Uniform1i(w.uTexV,2);
-            gl_Uniform1f(w.uBrightness,0.f);gl_Uniform1f(w.uContrast,0.f);gl_Uniform1f(w.uHighlights,0.f);gl_Uniform1f(w.uSaturation,0.f);
+            gl_Uniform1f(w.uBrightness,0.f);gl_Uniform1f(w.uContrast,0.f);gl_Uniform1f(w.uHighlights,0.f);gl_Uniform1f(w.uMidtones,0.f);gl_Uniform1f(w.uSaturation,0.f);
             gl_Uniform1f(w.uInvert,0.f);gl_Uniform1f(w.uAlpha,.80f);
             gl_Uniform1f(w.uBlur,0.f);
             gl_Uniform1f(w.uLumaMode,0.f);
@@ -19050,6 +19152,7 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
         gl_Uniform1f(w.uIsYUV, l.isYUV ? 1.0f : 0.0f);
         gl_Uniform1f(w.uBrightness, (float)l.brightness);
         gl_Uniform1f(w.uContrast, (float)l.contrast);
+        gl_Uniform1f(w.uMidtones, (float)l.midtones);
         gl_Uniform1f(w.uHighlights, (float)l.highlights);
         gl_Uniform1f(w.uSaturation, (float)l.saturation);
         gl_Uniform1f(w.uInvert, (float)l.invert);
@@ -19859,7 +19962,7 @@ static bool ensure_editor_projection_layer(Window& editor,const Layer* oldOutput
         std::copy(oldOutput->sourceUV,oldOutput->sourceUV+4,l->sourceUV);
         l->sourceRotationDeg=oldOutput->sourceRotationDeg;
         for(int i=0;i<4;++i)l->corners[i]=oldOutput->corners[i];
-        l->highlights=oldOutput->highlights;l->brightness=oldOutput->brightness;l->contrast=oldOutput->contrast;
+        l->midtones=oldOutput->midtones;l->highlights=oldOutput->highlights;l->brightness=oldOutput->brightness;l->contrast=oldOutput->contrast;
         l->saturation=oldOutput->saturation;
         l->invert=oldOutput->invert;
         l->maskInset=oldOutput->maskInset;
@@ -22388,6 +22491,11 @@ int main(int argc, char** argv) {
         if(g_mediaJob.pid<=0 && !pm_project_dialog_busy())physarum_auto_tick(); // check live beamer bounds; rebuild only on actual changes
         // Triggered by saved per-launch duration or SYSTEM -> ABSCHALTEN -> JA.
         // A terminated process cannot shut down the system; a new start re-arms it.
+        if(g_meshPiShutdown.load()&&g_mediaJob.pid<=0&&!pm_project_dialog_busy()&&
+           !g_import.active&&!g_restartAfterUpdate&&g_meshPiShutdown.exchange(false)){
+            fprintf(stderr,"[setPi] ALL OFF bestätigt.\n");
+            g_remotePowerRequest="shutdown";
+        }
         if(!g_remotePowerRequest.empty()){
             const bool reboot=g_remotePowerRequest=="reboot";
             g_remotePowerRequest.clear();

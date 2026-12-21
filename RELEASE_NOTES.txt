@@ -1,11 +1,7 @@
-MOPPER 1.4.86 · Zeitabgleich und Abschalttimer
+MOPPER 1.4.87 · setPi, Standbild und Mitten
 
-SYSTEM zeigt die Abweichung zur Browseruhr. Datum und Uhrzeit lassen sich manuell für einen oder alle erreichbaren, gekoppelten Linux-Rechner übernehmen. Die Zeitzone wird separat geändert. Die Netzwerkzeit bleibt unverändert.
+meshMyer ALL OFF kann MOPPER über meshLINK herunterfahren. Dazu müssen der private Schlüssel /etc/meshpi/meshPi.key und das beschreibbare Verzeichnis /var/lib/meshpi eingerichtet sein. MOPPER benötigt die Berechtigung zum Herunterfahren. Es wird kein Schlüssel mitgeliefert.
 
-Einmalig am Linux-Rechner freischalten. Der Befehl für die Standardinstallation steht unter SYSTEM → ZEITABGLEICH. Damit erhalten der lokale MOPPER-Benutzer und gekoppelte Fernbedienungen die Möglichkeit, die Systemzeit des Rechners zu ändern.
+Die Remote zeigt STANDBILD SUCHEN jetzt auch unter ZEITLEISTE. Antippen eines Reglernamens setzt nur diesen Parameter zurück und deaktiviert gegebenenfalls seinen LFO.
 
-Unter SYSTEM im Reiter der Fernbedienung siehst du die lokale Systemzeit, Zeitzone und den UTC-Abstand des ausgewählten MOPPERs. Wähle UHRZEIT, stelle z. B. 19:45 ein und tippe auf ÜBERNEHMEN. Die Remote zeigt das nächste Abschaltdatum und die Restzeit an.
-
-MOPPER speichert die Uhrzeit für jeden Start. Ist sie bereits vorbei, wird der nächste Termin vorgemerkt. DAUER bleibt als Alternative verfügbar. TIMER AUS löscht die Einstellung dauerhaft.
-
-Die Uhrzeit lässt sich auch im lokalen Systemmenü unter ABSCHALTEN einstellen. MOPPER muss zum Abschaltzeitpunkt laufen.
+Der neue Regler MITTEN hellt mittlere Tonwerte auf oder dunkelt sie ab. Tiefe Schatten und helle Lichter bleiben unverändert.

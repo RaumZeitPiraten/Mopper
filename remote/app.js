@@ -306,8 +306,22 @@ function renderParams(s){
       var baseSlider;
     }
     const slider=el('input');slider.type='range';slider.min=p.min;slider.max=p.max;slider.step=p.step||.01;slider.value=p.value;
-    if(['brightness','contrast'].includes(p.id)&&p.kind==='image'){slider.classList.add('brightness-centered');slider.setAttribute('aria-label',p.label+': 0 unverändert');}
+    if(['brightness','midtones','contrast'].includes(p.id)&&p.kind==='image'){slider.classList.add('brightness-centered');slider.setAttribute('aria-label',p.label+': 0 unverändert');}
     let lastSend=0,pendingChange=null;
+    const reset=el('button','param-reset',p.label);
+    reset.type='button';
+    reset.title=p.label+' zurücksetzen';
+    reset.setAttribute('aria-label',reset.title);
+    title.firstElementChild.replaceWith(reset);
+    reset.onclick=()=>{
+      if(pendingChange)clearTimeout(pendingChange);
+      window.lastControlsSig='';
+      if(p.kind==='image'){
+        const neutral=({lumaThreshold:.20,lumaSoftness:.06})[p.id]??0;
+        slider.value=neutral;setValue(neutral);
+        sendParam(p,s.selected,neutral);
+      }else act({op:'resetParam',id:s.selected,name:p.id});
+    };
     slider.addEventListener('input',()=>{setValue(slider.value);
       const t=Date.now();if(t-lastSend>100){lastSend=t;sendParam(p,s.selected,Number(slider.value));}
       else {if(pendingChange)clearTimeout(pendingChange);
@@ -771,13 +785,15 @@ function renderTransform(s){
   list.value=String(s.selected);
   const t=s.transform;
   paintMirrors(t);
-  const still=$('#mapping-still'),show=!!t?.stillAvailable;
-  $('#mapping-still-row').classList.toggle('hidden',!show);
-  still.disabled=!show||!!t?.stillOtherBusy||stillSending;
-  still.classList.toggle('on',!!t?.stillActive);
-  still.textContent=t?.stillActive?'WEITER ABSPIELEN':t?.stillBusy?'SUCHE · ABBRECHEN':'STANDBILD SUCHEN';
-  still.setAttribute('aria-pressed',String(!!t?.stillActive));
-  $('#mapping-still-status').textContent=t?.stillStatus||'';
+  for(const key of ['mapping-still','timeline-still']){
+    const still=$('#'+key),show=!!t?.stillAvailable;
+    $('#'+key+'-row').classList.toggle('hidden',!show);
+    still.disabled=!show||!!t?.stillOtherBusy||stillSending;
+    still.classList.toggle('on',!!t?.stillActive);
+    still.textContent=t?.stillActive?'WEITER ABSPIELEN':t?.stillBusy?'SUCHE · ABBRECHEN':'STANDBILD SUCHEN';
+    still.setAttribute('aria-pressed',String(!!t?.stillActive));
+    $('#'+key+'-status').textContent=t?.stillStatus||'';
+  }
   hasLightOutput=(s.projectors||[]).length>0;
   $('#flashlight-mode').disabled=!hasLightOutput;
   $('#flashlight-mode').classList.toggle('on',flashlight);
@@ -791,9 +807,9 @@ function renderTransform(s){
     `X ${(100*t.x).toFixed(1)}% · Y ${(100*t.y).toFixed(1)}% · Winkel ${t.angle.toFixed(1)}° · Breite ${(100*t.width).toFixed(1)}%`;
 }
 let stillSending=false;
-$('#mapping-still').onclick=async()=>{
+$('#timeline-still').onclick=$('#mapping-still').onclick=async()=>{
   if(!state?.transform?.stillAvailable||stillSending)return;
-  stillSending=true;$('#mapping-still').disabled=true;
+  stillSending=true;$('#mapping-still').disabled=$('#timeline-still').disabled=true;
   try{await api('POST','/api/action',{op:'still',id:state.selected});await poll();}
   catch(e){alertText(e.message);}
   finally{stillSending=false;if(state)renderTransform(state);}

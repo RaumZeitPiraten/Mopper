@@ -1,6 +1,6 @@
 """Compile the actual native serial loop with a clock shim and exercise a PTY."""
 from pathlib import Path
-import tempfile, subprocess, os
+import tempfile, subprocess, os, hmac
 source = (Path(__file__).resolve().parents[1] / 'pimapper-modular.cpp').read_text()
 section=source[source.index('static std::string g_serialPort;'):source.index('static const float g_layerColors')]
 preamble=r'''
@@ -20,6 +20,7 @@ preamble=r'''
 #include <sys/ioctl.h>
 #include <unistd.h>
 #include <pty.h>
+#include <sys/wait.h>
 #include "pm_meshlink.h"
 #include "pm_esp_traffic.h"
 #include "pm_project.h"
@@ -81,13 +82,40 @@ int main(){
     send(70);send(0);send(50);
     assert(until([](){std::lock_guard<std::mutex> l(g_espMtx);return g_espTriggerQueue.size()==4;}));
     {std::lock_guard<std::mutex> l(g_espMtx);assert(g_espTriggerQueue[1].routed&&!g_espTriggerQueue[2].routed&&!g_espTriggerQueue[3].routed);}
+    // Actual meshLINK frame format. The test only contains the serial loop, never a power command.
+    auto control=[&](int fn,const std::array<int,6>& values){
+        std::string msg="triggerID 252\r\nfunctionID "+std::to_string(fn)+"\r\n";
+        for(int i=0;i<6;++i)msg+="val"+std::to_string(i+1)+" "+std::to_string(values[i])+"\r\n";
+        assert(write(master,msg.data(),msg.size())==int(msg.size()));
+    };
+    const std::array<int,6> nonce{1,2,3,4,5,6},tag{TEST_TAG};
+    control(81,tag);control(80,nonce);control(81,{0,0,0,0,0,0});
+    send(70);
+    assert(until([](){std::lock_guard<std::mutex> l(g_espMtx);return g_espTriggerQueue.size()==5;}));
+    assert(!g_meshPiShutdown.load());
+    for(int i=0;i<3;i++){control(80,nonce);control(81,tag);}
+    assert(until([](){return g_meshPiShutdown.load();}));
     close(master);t.join();close(slave);
+    g_meshPiShutdown=false;
+    MeshPiReceiver restarted;
+    pm_meshlink::Packet n{252,80,1,2,3,4,5,6},mac{252,81,TEST_TAG};
+    restarted.receive(n,100);restarted.receive(mac,110);
+    assert(!g_meshPiShutdown.load());
+    restarted.receive(n,200);restarted.receive(mac,5200);
+    assert(restarted.pending.empty());
 }
 '''
 # Avoid an abbreviated template parameter (C++20): build in production dialect.
 test=test.replace('static bool until(auto test','template<class F> static bool until(F test')
 with tempfile.TemporaryDirectory() as work:
     src=Path(work)/'test.cpp'
-    src.write_text(preamble+section+test)
+    key=os.urandom(32)
+    (Path(work)/'meshPi.key').write_text(key.hex())
+    verifier=(Path(__file__).resolve().parents[1]/'meshpi_verify.py').read_text()
+    verifier=verifier.replace('/etc/meshpi/meshPi.key','meshPi.key').replace('/var/lib/meshpi/seen.sqlite3','seen.sqlite3')
+    (Path(work)/'meshpi_verify.py').write_text(verifier)
+    section=section.replace('/etc/meshpi/meshPi.key','meshPi.key')
+    tag=hmac.digest(key,b'PIOFF1'+bytes(range(1,7)),'sha256')[:6]
+    src.write_text(preamble+section+test.replace('TEST_TAG',','.join(map(str,tag))))
     subprocess.run(['g++','-std=c++17','-pthread','-I',str(Path(__file__).resolve().parents[1]),str(src),'-lutil','-o',str(Path(work)/'test')],check=True)
-    subprocess.run([str(Path(work)/'test')],check=True,timeout=15,env={**os.environ,'XDG_CONFIG_HOME':work})
+    subprocess.run([str(Path(work)/'test')],check=True,timeout=15,cwd=work,env={**os.environ,'XDG_CONFIG_HOME':work})

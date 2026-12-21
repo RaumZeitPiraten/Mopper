@@ -63,6 +63,8 @@ with tempfile.TemporaryDirectory() as d, socket.socket(socket.AF_INET,socket.SOC
             ({'op':'shutdownAt','time':'23:59'},b'SDC 1 1439'),
             ({'op':'shutdownTimer','minutes':0},b'SDT 1 0'),
             ({'op':'shutdownTimer','minutes':120},b'SDT 1 120'),
+            ({'op':'resetParam','id':42,'name':'uAgents'},b'RSP 42 uAgents'),
+            ({'op':'image','id':42,'name':'midtones','value':.5},b'IMG 42 midtones 0.5'),
             ({'op':'history','action':'undo'},b'HST 1 undo'),
             ({'op':'history','action':'redo'},b'HST 1 redo'),
             ({'op':'transform','mode':'move','a':.01,'b':0,'id':42,'gesture':4294967295},b'TRF 42 move 0.01000000 0.00000000 4294967295'),
