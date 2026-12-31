@@ -1517,6 +1517,9 @@ struct MarkerPie {
 };
 
 struct Window {
+    std::vector<Vec2> outputMask, maskQuads;
+    bool maskOutside=false, maskEditing=false, maskDirty=true;
+    int maskHandle=-1, maskHeight=0;
     SDL_Window*   sdl = nullptr;
     SDL_GLContext gl = nullptr;
     uint32_t      sdlId = 0;
@@ -5779,6 +5782,11 @@ static bool save_state(const std::string& path, bool quiet = false) {
           << " " << (w->isEditor ? 1 : 0) << " " << projectionLayerIndex
           << " " << (w->editorProjection ? 1 : 0) << " " << (w->projectionLocked ? 1 : 0)
           << " " << (w->outputEnabled ? 1 : 0) << "\n";
+        if(!w->outputMask.empty()){
+            f << "POLY " << w->maskOutside;
+            for(auto point:w->outputMask) f << " " << point.x << " " << point.y;
+            f << "\n";
+        }
         f << "V " << (w->viewCropReady?1:0);
         for(float uv:w->viewCrop.sourceUV)f << " " << uv;
         f << " " << w->viewCrop.sourceRotationDeg << "\n";
@@ -6002,6 +6010,13 @@ static bool load_state(const std::string& path, bool startWindowed) {
                 snprintf(title,sizeof(title),"MOPPER - Projektion / Display %d",disp);
                 SDL_SetWindowTitle(curWin->sdl,title);
             }
+        } else if(curWin && line.compare(0,5,"POLY ")==0){
+            std::istringstream input(line.substr(5));
+            Vec2 point;
+            if(input >> curWin->maskOutside)
+                while(curWin->outputMask.size()<256 && input >> point.x >> point.y &&
+                      point.x>=0 && point.x<=1 && point.y>=0 && point.y<=1)
+                    curWin->outputMask.push_back(point);
         } else if(line[0]=='V' && isV19 && curWin) {
             int ready=0;float uv[4]={0,0,1,1},rot=0;
             if(sscanf(line.c_str(),"V %d %f %f %f %f %f",&ready,&uv[0],&uv[1],&uv[2],&uv[3],&rot)==6 &&
@@ -16939,6 +16954,16 @@ static void canvas_media_update_external(Window& output,float mx,float my){
     if(output.externalDrag==1){
         for(int k=0;k<4;k++)layer->canvasCorners[k]={output.externalStartCorners[k].x+delta.x,
                                                        output.externalStartCorners[k].y+delta.y};
+    }else if(output.externalDrag==3){
+        Vec2 center=quad_center(output.externalStartCorners);
+        auto angle=[&](Vec2 pt){return std::atan2((pt.y-center.y)*g_canvasH,(pt.x-center.x)*g_canvasW);};
+        float a=angle(uv)-angle(output.externalStartUV);
+        for(int k=0;k<4;++k){
+            auto pt=output.externalStartCorners[k];
+            float dx=(pt.x-center.x)*g_canvasW,dy=(pt.y-center.y)*g_canvasH;
+            layer->canvasCorners[k]={center.x+(dx*std::cos(a)-dy*std::sin(a))/g_canvasW,
+                                     center.y+(dx*std::sin(a)+dy*std::cos(a))/g_canvasH};
+        }
     }else if(output.externalDrag==2){
         const int k=output.externalCorner,op=(k+2)%4;
         const Vec2 anchor=output.externalStartCorners[op],dragged=output.externalStartCorners[k];
@@ -18767,6 +18792,47 @@ static void update_module_projection_bounds(ShaderModule& m){
 // This is an output-only soft crop: it does not move with layer geometry,
 // and does not require framebuffer capture or alter the physical monitor.
 // Alpha at the very rim is 1 (black); it linearly decreases to 0 inside.
+static void draw_output_polygon(Window& w){
+    const auto& points=w.outputMask;
+    if(points.empty() && !w.maskEditing)return;
+    if(w.maskDirty || w.maskHeight!=w.height){
+        w.maskQuads.clear();
+        std::vector<float> hits;
+        for(int row=0;points.size()>=3 && row<w.height;++row){
+            const float y=(row+.5f)/w.height;
+            hits.clear();
+            if(w.maskOutside)hits.push_back(0);
+            for(size_t i=0;i<points.size();++i){
+                auto a=points[i], b=points[(i+1)%points.size()];
+                if((a.y>y)!=(b.y>y))
+                    hits.push_back(a.x+(y-a.y)*(b.x-a.x)/(b.y-a.y));
+            }
+            if(w.maskOutside)hits.push_back(1);
+            std::sort(hits.begin(),hits.end());
+            for(size_t i=1;i<hits.size();i+=2){
+                float a=hits[i-1], b=hits[i], top=float(row), bottom=top+1;
+                w.maskQuads.insert(w.maskQuads.end(),{{a,top},{b,top},{b,bottom},{a,bottom}});
+            }
+        }
+        w.maskHeight=w.height;w.maskDirty=false;
+    }
+    gl_UseProgram(0);glDisable(GL_TEXTURE_2D);glDisable(GL_DEPTH_TEST);
+    glColor4f(0,0,0,1);glBegin(GL_QUADS);
+    for(auto pt:w.maskQuads)glVertex2f(pt.x*w.width,pt.y);
+    glEnd();
+    if(w.maskEditing && g_editMode){
+        glColor4f(0,1,1,1);
+        glBegin(GL_LINE_LOOP);
+        for(auto pt:points)glVertex2f(pt.x*w.width,pt.y*w.height);
+        glEnd();
+        for(auto pt:points){
+            float x=pt.x*w.width,y=pt.y*w.height;
+            glBegin(GL_QUADS);glVertex2f(x-4,y-4);glVertex2f(x+4,y-4);
+            glVertex2f(x+4,y+4);glVertex2f(x-4,y+4);glEnd();
+        }
+        draw_text(12,12,1,"MASKE: Klick = Punkt | Ziehen | I = Innen/Aussen | Ruecktaste | Enter = Fertig");
+    }
+}
 static void draw_projector_edge_mask(const Window& w){
     if(!w.edgeMaskEnabled || !w.outputEnabled || w.isOverviewTool || w.isTimelineTool)return;
     gl_UseProgram(0);
@@ -19300,6 +19366,7 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     draw_projector_edge_mask(w);
+    draw_output_polygon(w);
     if(g_confirmExit && g_confirmExitWindow==w.sdlId){
         {PMUiScope ui(w,true);draw_exit_confirm(w);}
         return;
@@ -20777,6 +20844,18 @@ static void handle_key(Window& w, SDL_Keycode k, bool shift, bool ctrl,
     float step = shift ? 10.0f : 1.0f;
     // Global emergency navigation: SYSTEM is accessible even when no background
     // pixel exists (full-screen Physarum / overlapping media). F12 is reserved.
+    if(g_editMode && !w.projectionLocked && !w.isTimelineTool && !w.isOverviewTool &&
+       !g_confirmExit && !g_import.active && (k==SDLK_F6 || w.maskEditing)){
+        if(k==SDLK_F6 || k==SDLK_RETURN || k==SDLK_ESCAPE){
+            w.maskEditing=k==SDLK_F6 && !w.maskEditing;
+            w.maskHandle=-1;
+            if(!w.maskEditing)save_state(g_statePath,true);
+        }else if(k==SDLK_i){w.maskOutside=!w.maskOutside;w.maskDirty=true;}
+        else if(k==SDLK_BACKSPACE && !w.outputMask.empty()){
+            w.maskHandle=-1;w.outputMask.pop_back();w.maskDirty=true;
+        }
+        return;
+    }
     if(k==SDLK_F12 && !g_import.active){
         w.markerPie.active=false;
         const float x=std::clamp(float(w.mouseX),160.f,std::max(160.f,float(w.width)-160.f));
@@ -21505,6 +21584,21 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
     if(w.isOverviewTool && ev.button==SDL_BUTTON_LEFT && ev.y>=7 && ev.y<44 &&
        ev.x>=w.width-57){close_overview_tool();{traceReturn(__LINE__);return;}}
     if(g_import.active){traceReturn(__LINE__);return;} // Preview is modal: no accidental projector movement.
+    if(g_editMode && w.maskEditing && !w.projectionLocked && !g_confirmExit){
+        if(ev.button==SDL_BUTTON_LEFT){
+            w.maskHandle=-1;
+            for(size_t i=0;i<w.outputMask.size();++i){
+                auto pt=w.outputMask[i];
+                if(std::hypot(pt.x*w.width-ev.x,pt.y*w.height-ev.y)<12){w.maskHandle=int(i);break;}
+            }
+            if(w.maskHandle<0 && w.outputMask.size()<256){
+                w.maskHandle=int(w.outputMask.size());
+                w.outputMask.push_back({std::clamp(float(ev.x)/w.width,0.f,1.f),std::clamp(float(ev.y)/w.height,0.f,1.f)});
+                w.maskDirty=true;
+            }
+        }
+        return;
+    }
     if(!g_editMode && !g_secretMode){
         if(ev.button==SDL_BUTTON_RIGHT){
             if(w.pie.active)pie_close(w);
@@ -21869,7 +21963,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
             Vec2 start;
             if(canvas_media_screen_to_uv(w,mx,my,start)){
                 layout_capture_undo();
-                w.externalMedia=shared;w.externalDrag=(handle>=0)?2:1;
+                w.externalMedia=shared;w.externalDrag=(SDL_GetModState()&KMOD_CTRL)?3:(handle>=0?2:1);
                 w.externalCorner=handle;w.externalStartUV=start;
                 for(int k=0;k<4;k++)w.externalStartCorners[k]=shared->canvasCorners[k];
                 SDL_CaptureMouse(SDL_TRUE);
@@ -21946,6 +22040,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
         layout_capture_undo();
         int newIdx = bring_to_front(w, ql);
         if(w.layers[newIdx]->canvasLocked){warn_media_locked(w.layers[newIdx]->source);{traceReturn(__LINE__);return;}}
+        if(SDL_GetModState()&KMOD_CTRL){begin_rotate(w,newIdx,mx,my);return;}
         w.dragMode = DRAG_QUAD;
         w.dragLayer = newIdx;
         w.dragStartX = mx; w.dragStartY = my;
@@ -21955,6 +22050,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
 }
 
 static void handle_mouse_up(Window& w, const SDL_MouseButtonEvent& ev) {
+    if(w.maskEditing && g_editMode){w.maskHandle=-1;return;}
     if(w.timelineDrag>=0){if(w.timelineDrag==10)timeline_apply_drag(w,float(ev.x),float(ev.y));timeline_mouse_up(w);SDL_CaptureMouse(SDL_FALSE);return;}
 
     if(g_import.active)return;
@@ -22004,6 +22100,13 @@ static void handle_mouse_up(Window& w, const SDL_MouseButtonEvent& ev) {
 static void handle_mouse_motion(Window& w, const SDL_MouseMotionEvent& ev) {
     w.mouseX = ev.x; w.mouseY = ev.y;
     if(g_import.active)return;
+    if(g_editMode && w.maskEditing && !w.projectionLocked){
+        if((ev.state&SDL_BUTTON_LMASK) && w.maskHandle>=0 && size_t(w.maskHandle)<w.outputMask.size()){
+            w.outputMask[w.maskHandle]={std::clamp(float(ev.x)/w.width,0.f,1.f),std::clamp(float(ev.y)/w.height,0.f,1.f)};
+            w.maskDirty=true;
+        }
+        return;
+    }
     float mx = (float)ev.x, my = (float)ev.y;
     if(g_triggerHeld.active && g_editMode && !g_startEditMode){
         if(auto module=g_triggerEditModule.lock()){

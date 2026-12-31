@@ -507,3 +507,7 @@ header{padding-block:8px;min-height:58px}
 .param-head .param-reset{color:inherit;font:inherit;letter-spacing:inherit;text-align:right;background:none;border:0;padding:5px 0;min-height:30px;cursor:pointer;touch-action:manipulation}
 .param-reset::after{content:" ↺";color:var(--accent)}
 .param-reset:active{color:var(--accent)}
+
+main .tabs{display:flex;overflow-x:auto;gap:4px;padding:3px 0 5px}
+main .tab{flex:1 0 auto;min-height:36px;padding:3px 8px}
+main .card,main .runbar{margin-block:5px;padding-block:7px}

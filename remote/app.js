@@ -785,7 +785,8 @@ function renderTransform(s){
   list.value=String(s.selected);
   const t=s.transform;
   paintMirrors(t);
-  for(const key of ['mapping-still','timeline-still']){
+  {
+    const key='timeline-still';
     const still=$('#'+key),show=!!t?.stillAvailable;
     $('#'+key+'-row').classList.toggle('hidden',!show);
     still.disabled=!show||!!t?.stillOtherBusy||stillSending;
@@ -807,9 +808,9 @@ function renderTransform(s){
     `X ${(100*t.x).toFixed(1)}% · Y ${(100*t.y).toFixed(1)}% · Winkel ${t.angle.toFixed(1)}° · Breite ${(100*t.width).toFixed(1)}%`;
 }
 let stillSending=false;
-$('#timeline-still').onclick=$('#mapping-still').onclick=async()=>{
+$('#timeline-still').onclick=async()=>{
   if(!state?.transform?.stillAvailable||stillSending)return;
-  stillSending=true;$('#mapping-still').disabled=$('#timeline-still').disabled=true;
+  stillSending=true;$('#timeline-still').disabled=true;
   try{await api('POST','/api/action',{op:'still',id:state.selected});await poll();}
   catch(e){alertText(e.message);}
   finally{stillSending=false;if(state)renderTransform(state);}

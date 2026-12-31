@@ -6,16 +6,10 @@
 <button id="remote-full" type="button" aria-label="Vollbild einschalten" aria-pressed="false" title="Vollbild einschalten">
 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
 <path id="full-icon" d="M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5"/></svg></button></div></header>
-<main><div class="hub-panel">
-<label for="hub-device">MOPPER HUB</label><small id="hub-entry" class="hub-entry"></small><select id="hub-device" aria-label="MOPPER Instanz" disabled><option>Geräte werden gesucht …</option></select>
-<div class="hub-tools"><button id="hub-home" type="button" hidden>HUB-START</button><button id="hub-rename" type="button" disabled>NAME</button><button id="hub-copy" type="button" disabled>KOPPLUNGSCODE</button></div>
-<div id="hub-pair" hidden><form id="hub-pair-form"><label for="hub-pair-key">4-stelliger HUB-PIN aus dem QR-Fenster (oder QR-Link)</label><input id="hub-pair-key" type="password" placeholder="PIN oder Kopplungslink" autocomplete="off" autocapitalize="off" spellcheck="false" required><button type="submit">KOPPELN</button></form></div>
-<small id="hub-feedback" role="status"></small></div>
-<div class="tabs"><button class="tab active" data-tab="sources">QUELLEN</button><button class="tab" data-tab="timeline">ZEITLEISTE</button><button class="tab" data-tab="transform">BEWEGUNG</button><button class="tab" data-tab="projectors">PROJEKTOREN</button><button class="tab" data-tab="plugin">PARAMETER</button><button class="tab" data-tab="canvas">STREAM</button><button class="tab" data-tab="esp">ESP-NOW</button><button class="tab" data-tab="system">SYSTEM<span id="system-badge" hidden> !</span></button></div>
+<main><div class="tabs"><button class="tab active" data-tab="sources">QUELLEN</button><button class="tab" data-tab="timeline">ZEITLEISTE</button><button class="tab" data-tab="transform">BEWEGUNG</button><button class="tab" data-tab="projectors">PROJEKTOREN</button><button class="tab" data-tab="plugin">PARAMETER</button><button class="tab" data-tab="canvas">STREAM</button><button class="tab" data-tab="esp">ESP-NOW</button><button class="tab" data-tab="system">SYSTEM<span id="system-badge" hidden> !</span></button></div>
 <div class="runbar" role="group" aria-label="Modus und Mapping"><span id="mode-label">MODUS · VERBINDE …</span><button id="mode-toggle" type="button" disabled>RUN STARTEN</button><button id="all-pause" type="button" disabled>ALL PAUSE</button>
 <button type="button" class="history" id="undo" aria-label="Mapping rückgängig" title="Mapping rückgängig" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5 3 11l6 6M3 11h10q7 0 7 8"/></svg></button>
 <button type="button" class="history" id="redo" aria-label="Mapping wiederholen" title="Mapping wiederholen" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 5 6 6-6 6m6-6h-10q-7 0-7 8"/></svg></button></div>
-<a id="remote-stable" hidden>Feste lokale Adresse öffnen · danach als Lesezeichen speichern</a>
 <section id="sources" class="page"><div class="section-title">QUELLEN <span id="sourcecount"></span></div><div class="upload-row"><input id="source-file" class="sr-only" type="file" multiple accept="video/*,image/jpeg,image/png,image/webp,image/bmp,.mkv,.avi,.mov,.m4v,.ogv,.mpg,.mpeg"><button id="source-upload" type="button">＋ QUELLE HINZUFÜGEN</button><button id="sources-all-off" type="button" disabled>ALLE AUS</button><span id="upload-progress" role="status"></span></div><div id="source-list"></div></section>
 <section id="timeline" class="page hidden"><div class="section-title">ZEITLEISTE <span id="timeline-kind">LIVE</span></div>
 <div class="card"><label class="muted" for="timeline-source">QUELLE</label><select id="timeline-source"></select>
@@ -27,7 +21,6 @@
 <section id="transform" class="page hidden"><div class="section-title">BEWEGUNG <span>MEDIUM · NICHT PROJEKTOR</span></div>
 <div class="card"><label class="muted" for="transform-source">QUELLE</label><select id="transform-source"></select>
 <div id="transform-info" class="transform-readout">Keine Quelle gewählt</div>
-<div id="mapping-still-row" class="mapping-still-row hidden"><button id="mapping-still" type="button" class="mirror-button">STANDBILD SUCHEN</button><span id="mapping-still-status" role="status"></span></div>
 <div class="motion-console">
   <div class="rotation-dial" id="rotation-dial" aria-label="Drehregler um den Mittelpunkt">
     <span class="rotation-guide"></span><span class="rotation-label">↺ DREHEN ↻</span>
@@ -71,7 +64,13 @@
 <div class="section-title">LETZTE EREIGNISSE</div>
 <div class="card" id="esp-events"></div>
 </section>
-<section id="system" class="page hidden"><div class="section-title">SYSTEM</div>
+<section id="system" class="page hidden"><div class="section-title">SYSTEM</div><div class="hub-panel">
+<label for="hub-device">MOPPER HUB</label><small id="hub-entry" class="hub-entry"></small><select id="hub-device" aria-label="MOPPER Instanz" disabled><option>Geräte werden gesucht …</option></select>
+<div class="hub-tools"><button id="hub-home" type="button" hidden>HUB-START</button><button id="hub-rename" type="button" disabled>NAME</button><button id="hub-copy" type="button" disabled>KOPPLUNGSCODE</button></div>
+<div id="hub-pair" hidden><form id="hub-pair-form"><label for="hub-pair-key">4-stelliger HUB-PIN aus dem QR-Fenster (oder QR-Link)</label><input id="hub-pair-key" type="password" placeholder="PIN oder Kopplungslink" autocomplete="off" autocapitalize="off" spellcheck="false" required><button type="submit">KOPPELN</button></form></div>
+<small id="hub-feedback" role="status"></small></div>
+<a id="remote-stable" hidden>Feste lokale Adresse öffnen · danach als Lesezeichen speichern</a>
+
 <div class="card"><div class="sys-stats" id="system-info">Keine Verbindung</div>
 <div class="sys-row"><span>UPDATE <small id="update-status" role="status">Signierte Beta</small></span>
 <button type="button" class="sys-apply" id="update-action" disabled>PRÜFEN</button></div>
