@@ -1516,9 +1516,18 @@ struct MarkerPie {
     bool radiusEdited=false;      // scroll survives later ID selection
 };
 
+struct OutputPolygon {
+    std::vector<Vec2> points;
+    bool outside=false;
+};
+
 struct Window {
-    std::vector<Vec2> outputMask, maskQuads;
-    bool maskOutside=false, maskEditing=false, maskDirty=true;
+    std::vector<OutputPolygon> polygons{OutputPolygon{}};
+    size_t activePolygon=0;
+    bool maskMenu=false;
+    int maskMenuX=0,maskMenuY=0;
+    std::vector<Vec2> maskQuads;
+    bool maskEditing=false, maskDirty=true;
     int maskHandle=-1, maskHeight=0;
     SDL_Window*   sdl = nullptr;
     SDL_GLContext gl = nullptr;
@@ -5782,9 +5791,10 @@ static bool save_state(const std::string& path, bool quiet = false) {
           << " " << (w->isEditor ? 1 : 0) << " " << projectionLayerIndex
           << " " << (w->editorProjection ? 1 : 0) << " " << (w->projectionLocked ? 1 : 0)
           << " " << (w->outputEnabled ? 1 : 0) << "\n";
-        if(!w->outputMask.empty()){
-            f << "POLY " << w->maskOutside;
-            for(auto point:w->outputMask) f << " " << point.x << " " << point.y;
+        for(const auto& polygon:w->polygons){
+            if(polygon.points.empty())continue;
+            f << "POLY " << polygon.outside;
+            for(auto point:polygon.points) f << " " << point.x << " " << point.y;
             f << "\n";
         }
         f << "V " << (w->viewCropReady?1:0);
@@ -6013,10 +6023,15 @@ static bool load_state(const std::string& path, bool startWindowed) {
         } else if(curWin && line.compare(0,5,"POLY ")==0){
             std::istringstream input(line.substr(5));
             Vec2 point;
-            if(input >> curWin->maskOutside)
-                while(curWin->outputMask.size()<256 && input >> point.x >> point.y &&
+            OutputPolygon polygon;
+            if(input >> polygon.outside)
+                while(polygon.points.size()<256 && input >> point.x >> point.y &&
                       point.x>=0 && point.x<=1 && point.y>=0 && point.y<=1)
-                    curWin->outputMask.push_back(point);
+                    polygon.points.push_back(point);
+            if(!polygon.points.empty()){
+                if(curWin->polygons.front().points.empty())curWin->polygons.clear();
+                curWin->polygons.push_back(std::move(polygon));
+            }
         } else if(line[0]=='V' && isV19 && curWin) {
             int ready=0;float uv[4]={0,0,1,1},rot=0;
             if(sscanf(line.c_str(),"V %d %f %f %f %f %f",&ready,&uv[0],&uv[1],&uv[2],&uv[3],&rot)==6 &&
@@ -18792,26 +18807,53 @@ static void update_module_projection_bounds(ShaderModule& m){
 // This is an output-only soft crop: it does not move with layer geometry,
 // and does not require framebuffer capture or alter the physical monitor.
 // Alpha at the very rim is 1 (black); it linearly decreases to 0 inside.
+// Use the same nearest-corner hit for pointer feedback and drag capture.
+static std::pair<int,int> polygon_corner(const Window& w,int x,int y){
+    float distance=12.f;
+    std::pair<int,int> hit{-1,-1};
+    for(size_t m=0;m<w.polygons.size();++m){
+        const auto& pts=w.polygons[m].points;
+        for(size_t i=0;i<pts.size();++i){
+            float d=std::hypot(pts[i].x*w.width-x,pts[i].y*w.height-y);
+            if(d<distance){distance=d;hit={int(m),int(i)};}
+        }
+    }
+    return hit;
+}
+static bool polygon_contains(const OutputPolygon& polygon,float x,float y){
+    bool inside=false;
+    const auto& pts=polygon.points;
+    for(size_t i=0;i<pts.size();++i){
+        auto a=pts[i], b=pts[(i+1)%pts.size()];
+        if((a.y>y)!=(b.y>y) && x<a.x+(y-a.y)*(b.x-a.x)/(b.y-a.y))inside=!inside;
+    }
+    return inside;
+}
+static constexpr const char* maskActions[]={"Innen ausblenden","Aussen ausblenden","Neue Maske","Naechste Maske","Maske entfernen","Fertig"};
+static constexpr int maskRows=sizeof(maskActions)/sizeof(*maskActions),maskRowH=28,maskMenuW=190;
+
 static void draw_output_polygon(Window& w){
-    const auto& points=w.outputMask;
-    if(points.empty() && !w.maskEditing)return;
+    if(w.polygons.size()==1 && w.polygons.front().points.empty() && !w.maskEditing)return;
     if(w.maskDirty || w.maskHeight!=w.height){
         w.maskQuads.clear();
         std::vector<float> hits;
-        for(int row=0;points.size()>=3 && row<w.height;++row){
-            const float y=(row+.5f)/w.height;
-            hits.clear();
-            if(w.maskOutside)hits.push_back(0);
-            for(size_t i=0;i<points.size();++i){
-                auto a=points[i], b=points[(i+1)%points.size()];
-                if((a.y>y)!=(b.y>y))
-                    hits.push_back(a.x+(y-a.y)*(b.x-a.x)/(b.y-a.y));
-            }
-            if(w.maskOutside)hits.push_back(1);
-            std::sort(hits.begin(),hits.end());
-            for(size_t i=1;i<hits.size();i+=2){
-                float a=hits[i-1], b=hits[i], top=float(row), bottom=top+1;
-                w.maskQuads.insert(w.maskQuads.end(),{{a,top},{b,top},{b,bottom},{a,bottom}});
+        for(const auto& polygon:w.polygons){
+            const auto& points=polygon.points;
+            for(int row=0;points.size()>=3 && row<w.height;++row){
+                const float y=(row+.5f)/w.height;
+                hits.clear();
+                if(polygon.outside)hits.push_back(0);
+                for(size_t i=0;i<points.size();++i){
+                    auto a=points[i], b=points[(i+1)%points.size()];
+                    if((a.y>y)!=(b.y>y))
+                        hits.push_back(a.x+(y-a.y)*(b.x-a.x)/(b.y-a.y));
+                }
+                if(polygon.outside)hits.push_back(1);
+                std::sort(hits.begin(),hits.end());
+                for(size_t i=1;i<hits.size();i+=2){
+                    float a=hits[i-1], b=hits[i], top=float(row), bottom=top+1;
+                    w.maskQuads.insert(w.maskQuads.end(),{{a,top},{b,top},{b,bottom},{a,bottom}});
+                }
             }
         }
         w.maskHeight=w.height;w.maskDirty=false;
@@ -18821,16 +18863,33 @@ static void draw_output_polygon(Window& w){
     for(auto pt:w.maskQuads)glVertex2f(pt.x*w.width,pt.y);
     glEnd();
     if(w.maskEditing && g_editMode){
-        glColor4f(0,1,1,1);
-        glBegin(GL_LINE_LOOP);
-        for(auto pt:points)glVertex2f(pt.x*w.width,pt.y*w.height);
-        glEnd();
-        for(auto pt:points){
-            float x=pt.x*w.width,y=pt.y*w.height;
-            glBegin(GL_QUADS);glVertex2f(x-4,y-4);glVertex2f(x+4,y-4);
-            glVertex2f(x+4,y+4);glVertex2f(x-4,y+4);glEnd();
+        auto hit=polygon_corner(w,w.mouseX,w.mouseY);
+        for(size_t m=0;m<w.polygons.size();++m){
+            bool active=m==w.activePolygon;
+            glColor4f(active?0.f:.6f,active?1.f:.7f,1,1);
+            glBegin(GL_LINE_LOOP);
+            for(auto pt:w.polygons[m].points)glVertex2f(pt.x*w.width,pt.y*w.height);
+            glEnd();
+            for(size_t i=0;i<w.polygons[m].points.size();++i){
+                auto pt=w.polygons[m].points[i];
+                bool hot=!w.maskMenu && hit==std::make_pair(int(m),int(i));
+                float x=pt.x*w.width,y=pt.y*w.height,d=hot?8.f:4.f;
+                glColor4f(hot?1.f:0.f,hot?.7f:1.f,hot?0.f:1.f,1);
+                glBegin(GL_QUADS);glVertex2f(x-d,y-d);glVertex2f(x+d,y-d);
+                glVertex2f(x+d,y+d);glVertex2f(x-d,y+d);glEnd();
+            }
         }
-        draw_text(12,12,1,"MASKE: Klick = Punkt | Ziehen | I = Innen/Aussen | Ruecktaste | Enter = Fertig");
+        auto label="MASKEN   "+std::to_string(w.activePolygon+1)+" / "+std::to_string(w.polygons.size())+
+            (w.polygons[w.activePolygon].outside?"   AUSSEN":"   INNEN")+"   |   Rechtsklick: Werkzeuge   |   Enter: Fertig";
+        glColor4f(1,1,1,1);draw_text(12,12,1,label.c_str());
+        if(w.maskMenu){
+            int x=w.maskMenuX,y=w.maskMenuY;
+            glColor4f(.05,.1,.12,1);
+            glBegin(GL_QUADS);glVertex2f(x,y);glVertex2f(x+maskMenuW,y);
+            glVertex2f(x+maskMenuW,y+maskRows*maskRowH);glVertex2f(x,y+maskRows*maskRowH);glEnd();
+            glColor4f(1,1,1,1);
+            for(int i=0;i<maskRows;++i)draw_text(x+8,y+7+i*maskRowH,1,maskActions[i]);
+        }
     }
 }
 static void draw_projector_edge_mask(const Window& w){
@@ -19372,6 +19431,7 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
         return;
     }
 
+    if(w.maskEditing && g_editMode){if(w.hasMouse)draw_crosshair(w);return;}
     if(g_remote.enabled)draw_run_flashlight(w,true);
     // RUN is always projection-clean: no permanent FPS or layer ID text.
     // A short, subtle hint is shown *only* in the editor window after movement.
@@ -20847,12 +20907,13 @@ static void handle_key(Window& w, SDL_Keycode k, bool shift, bool ctrl,
     if(g_editMode && !w.projectionLocked && !w.isTimelineTool && !w.isOverviewTool &&
        !g_confirmExit && !g_import.active && (k==SDLK_F6 || w.maskEditing)){
         if(k==SDLK_F6 || k==SDLK_RETURN || k==SDLK_ESCAPE){
+            w.maskMenu=false;
             w.maskEditing=k==SDLK_F6 && !w.maskEditing;
             w.maskHandle=-1;
             if(!w.maskEditing)save_state(g_statePath,true);
-        }else if(k==SDLK_i){w.maskOutside=!w.maskOutside;w.maskDirty=true;}
-        else if(k==SDLK_BACKSPACE && !w.outputMask.empty()){
-            w.maskHandle=-1;w.outputMask.pop_back();w.maskDirty=true;
+        }else if(k==SDLK_i){w.polygons[w.activePolygon].outside=!w.polygons[w.activePolygon].outside;w.maskDirty=true;}
+        else if(k==SDLK_BACKSPACE && !w.polygons[w.activePolygon].points.empty()){
+            w.maskHandle=-1;w.polygons[w.activePolygon].points.pop_back();w.maskDirty=true;
         }
         return;
     }
@@ -21585,15 +21646,36 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
        ev.x>=w.width-57){close_overview_tool();{traceReturn(__LINE__);return;}}
     if(g_import.active){traceReturn(__LINE__);return;} // Preview is modal: no accidental projector movement.
     if(g_editMode && w.maskEditing && !w.projectionLocked && !g_confirmExit){
-        if(ev.button==SDL_BUTTON_LEFT){
-            w.maskHandle=-1;
-            for(size_t i=0;i<w.outputMask.size();++i){
-                auto pt=w.outputMask[i];
-                if(std::hypot(pt.x*w.width-ev.x,pt.y*w.height-ev.y)<12){w.maskHandle=int(i);break;}
+        auto hit=polygon_corner(w,ev.x,ev.y);
+        if(ev.button==SDL_BUTTON_RIGHT){
+            if(hit.first>=0)w.activePolygon=hit.first;
+            else for(size_t m=w.polygons.size();m>0;--m)
+                if(polygon_contains(w.polygons[m-1],float(ev.x)/w.width,float(ev.y)/w.height)){w.activePolygon=m-1;break;}
+            w.maskHandle=-1;w.maskMenu=true;
+            w.maskMenuX=std::clamp(ev.x,0,std::max(0,w.width-maskMenuW));
+            w.maskMenuY=std::clamp(ev.y,0,std::max(0,w.height-maskRows*maskRowH));
+        }else if(ev.button==SDL_BUTTON_LEFT && w.maskMenu){
+            w.maskMenu=false;
+            int x=ev.x-w.maskMenuX,y=ev.y-w.maskMenuY;
+            if(x<0 || x>=maskMenuW || y<0 || y>=maskRows*maskRowH)return;
+            switch(y/maskRowH){
+                case 0:case 1:w.polygons[w.activePolygon].outside=y/maskRowH==1;break;
+                case 2:if(!w.polygons[w.activePolygon].points.empty()){
+                    w.polygons.emplace_back();w.activePolygon=w.polygons.size()-1;
+                }break;
+                case 3:w.activePolygon=(w.activePolygon+1)%w.polygons.size();break;
+                case 4:w.polygons.erase(w.polygons.begin()+w.activePolygon);
+                    if(w.polygons.empty())w.polygons.emplace_back();
+                    w.activePolygon=std::min(w.activePolygon,w.polygons.size()-1);break;
+                case 5:w.maskEditing=false;save_state(g_statePath,true);break;
             }
-            if(w.maskHandle<0 && w.outputMask.size()<256){
-                w.maskHandle=int(w.outputMask.size());
-                w.outputMask.push_back({std::clamp(float(ev.x)/w.width,0.f,1.f),std::clamp(float(ev.y)/w.height,0.f,1.f)});
+            w.maskDirty=true;
+        }else if(ev.button==SDL_BUTTON_LEFT){
+            w.maskHandle=hit.second;
+            if(hit.first>=0)w.activePolygon=hit.first;
+            if(w.maskHandle<0 && w.polygons[w.activePolygon].points.size()<256){
+                w.maskHandle=int(w.polygons[w.activePolygon].points.size());
+                w.polygons[w.activePolygon].points.push_back({std::clamp(float(ev.x)/w.width,0.f,1.f),std::clamp(float(ev.y)/w.height,0.f,1.f)});
                 w.maskDirty=true;
             }
         }
@@ -22101,8 +22183,8 @@ static void handle_mouse_motion(Window& w, const SDL_MouseMotionEvent& ev) {
     w.mouseX = ev.x; w.mouseY = ev.y;
     if(g_import.active)return;
     if(g_editMode && w.maskEditing && !w.projectionLocked){
-        if((ev.state&SDL_BUTTON_LMASK) && w.maskHandle>=0 && size_t(w.maskHandle)<w.outputMask.size()){
-            w.outputMask[w.maskHandle]={std::clamp(float(ev.x)/w.width,0.f,1.f),std::clamp(float(ev.y)/w.height,0.f,1.f)};
+        if((ev.state&SDL_BUTTON_LMASK) && w.maskHandle>=0 && size_t(w.maskHandle)<w.polygons[w.activePolygon].points.size()){
+            w.polygons[w.activePolygon].points[w.maskHandle]={std::clamp(float(ev.x)/w.width,0.f,1.f),std::clamp(float(ev.y)/w.height,0.f,1.f)};
             w.maskDirty=true;
         }
         return;
