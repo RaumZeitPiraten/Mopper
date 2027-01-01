@@ -1136,7 +1136,7 @@ enum PieAction {
     PA_OPEN_FX, PA_OPEN_BLEND, PA_OPEN_PLAY, PA_OPEN_LAYER, PA_OPEN_TRIGGER,
     PA_OPEN_MODULE_TOOLS, PA_MODULE_TRIGGER, PA_MODULE_MASK, PA_MODULE_INFLUENCE, PA_MODULE_RESET,
     PA_OPEN_DELETE_CONFIRM, PA_DELETE_CANCEL,
-    PA_OPEN_PLAYTIME, PA_OPEN_TIMELINE, PA_OPEN_FADE, PA_OPEN_BRIGHTNESS, PA_OPEN_SATURATION, PA_OPEN_BLUR, PA_OPEN_LUMA,
+    PA_OPEN_MASKS, PA_OPEN_PLAYTIME, PA_OPEN_TIMELINE, PA_OPEN_FADE, PA_OPEN_BRIGHTNESS, PA_OPEN_SATURATION, PA_OPEN_BLUR, PA_OPEN_LUMA,
     PA_LUMA_OFF, PA_LUMA_BLACK, PA_LUMA_WHITE, PA_LUMA_LEVELS,
     PA_TOGGLE_INVERT, PA_OPEN_ESP, PA_START_POINT_EDIT,
     PA_NEW_SOURCE, PA_NEW_IMAGE, PA_NEW_VIDEO, PA_REPLACE_VIDEO, PA_TOUCH_TOGGLE, PA_NEW_WINDOW, PA_NEW_CAMERA, PA_NEW_IP_CAMERA, PA_EDIT_IP_CAMERA, PA_NEW_CAMERA_TEST, PA_NEW_BLOB, PA_OPEN_BLOB_SETTINGS, PA_BLOB_THRESHOLD, PA_BLOB_BLUR, PA_BLOB_LENGTH, PA_BLOB_WIDTH, PA_BLOB_COLOR, PA_BLOB_MODE, PA_BLOB_TRAIL, PA_BLOB_DECAY, PA_BLOB_DENSITY, PA_BLOB_FREEZE, PA_BLOB_FX_TOGGLE, PA_BLOB_QUALITY_SLIDER, PA_BLOB_QUALITY_FAST, PA_BLOB_QUALITY_NORMAL, PA_BLOB_QUALITY_FINE, PA_BLOB_GROUP_DETECTION, PA_BLOB_GROUP_LINE, PA_BLOB_GROUP_ONION, PA_BLOB_WORM_MENU, PA_BLOB_WORM_TOGGLE, PA_BLOB_WORM_LENGTH, PA_BLOB_WORM_SPEED, PA_BLOB_WORM_MORE, PA_BLOB_WORM_COUNT, PA_BLOB_WORM_CONNECT, PA_BLOB_WORM_RANDOM, PA_BLOB_WORM_TAPER, PA_BLOB_WORM_BRANCH, PA_BLOB_WORM_GROW, PA_OPEN_CAMERA,
@@ -1235,6 +1235,7 @@ struct PieMenu {
 // live on empty background; all temporal and trigger controls remain reachable
 // from ANY mapped medium, including still images and endless sources.
 static PieItem BACKGROUND_MAIN_ITEMS[] = {
+    {"MASKEN", PA_OPEN_MASKS},
     {"QUELLE",   PA_NEW_SOURCE},
     // WERKZEUGE ersetzt hier EBENEN: die Quellenliste des Werkzeugfensters
     // waehlt ebenfalls alle (auch verdeckten) Quellen. PA_OPEN_LAYER_PICK
@@ -1245,6 +1246,7 @@ static PieItem BACKGROUND_MAIN_ITEMS[] = {
     {"?",        PA_HELP},
 };
 static PieItem LAYER_MAIN_ITEMS[] = {
+    {"MASKEN", PA_OPEN_MASKS},
     {"QUELLE", PA_NEW_SOURCE}, // Always allow another source over a full-screen layer.
     {"FX",       PA_OPEN_FX},
     {"WERKZEUGE", PA_OPEN_TIMELINE}, // Werkzeugfenster mit dieser Quelle; altes PLAY-Untermenue bleibt im Code, aber unsichtbar.
@@ -1472,10 +1474,12 @@ static void pm_save_pie_mode(){
         fprintf(stderr,"[Pie] Menue-Modus konnte nicht gespeichert werden.\n");
 }
 static PieItem SIMPLE_BACKGROUND_ITEMS[] = {
+    {"MASKEN", PA_OPEN_MASKS},
     {"QUELLE",PA_NEW_SOURCE},{"EBENEN",PA_OPEN_LAYER_PICK},
     {"DISPLAYS",PA_OPEN_DISPLAYS},{"SYSTEM",PA_OPEN_SYSTEM},
 };
 static PieItem SIMPLE_LAYER_MAIN_ITEMS[] = {
+    {"MASKEN", PA_OPEN_MASKS},
     {"QUELLE",PA_NEW_SOURCE},{"FX",PA_OPEN_FX},{"LAYER",PA_OPEN_LAYER},
     {"AUSGABE",PA_OPEN_OUTPUTS},{"SYSTEM",PA_OPEN_SYSTEM},{"X",PA_OPEN_DELETE_CONFIRM},
 };
@@ -1516,16 +1520,20 @@ struct MarkerPie {
     bool radiusEdited=false;      // scroll survives later ID selection
 };
 
+struct MaskSpan {float left,right,alphaLeft,alphaRight;int row;};
 struct OutputPolygon {
     std::vector<Vec2> points;
     bool outside=false;
+    int feather=0;
 };
 
 struct Window {
     std::vector<OutputPolygon> polygons{OutputPolygon{}};
     size_t activePolygon=0;
-    bool maskMenu=false;
+    bool maskMenu=false,maskFeatherDrag=false;
     int maskMenuX=0,maskMenuY=0;
+    std::vector<MaskSpan> featherSpans;
+    int maskWidth=0;
     std::vector<Vec2> maskQuads;
     bool maskEditing=false, maskDirty=true;
     int maskHandle=-1, maskHeight=0;
@@ -5796,6 +5804,7 @@ static bool save_state(const std::string& path, bool quiet = false) {
             f << "POLY " << polygon.outside;
             for(auto point:polygon.points) f << " " << point.x << " " << point.y;
             f << "\n";
+            if(polygon.feather)f << "PF " << polygon.feather << "\n";
         }
         f << "V " << (w->viewCropReady?1:0);
         for(float uv:w->viewCrop.sourceUV)f << " " << uv;
@@ -6032,6 +6041,10 @@ static bool load_state(const std::string& path, bool startWindowed) {
                 if(curWin->polygons.front().points.empty())curWin->polygons.clear();
                 curWin->polygons.push_back(std::move(polygon));
             }
+        } else if(curWin && line.compare(0,3,"PF ")==0){
+            int feather=0;
+            if(sscanf(line.c_str(),"PF %d",&feather)==1)
+                curWin->polygons.back().feather=std::clamp(feather,0,64);
         } else if(line[0]=='V' && isV19 && curWin) {
             int ready=0;float uv[4]={0,0,1,1},rot=0;
             if(sscanf(line.c_str(),"V %d %f %f %f %f %f",&ready,&uv[0],&uv[1],&uv[2],&uv[3],&rot)==6 &&
@@ -7499,6 +7512,7 @@ static const char* pie_shortcut(PieAction a){
     switch(a){
       case PA_OPEN_SYSTEM:return "F12";
       case PA_REMOTE_TOGGLE:return "";
+      case PA_OPEN_MASKS:return "F6";
       case PA_OPEN_TIMELINE:return "L";
       case PA_MODULE_MASK:return "M";
       case PA_MODULE_TRIGGER:return "T";
@@ -7885,6 +7899,7 @@ static const char* pie_tooltip(PieAction a){
     case PA_OPEN_FX:return "FARBEN / FILTER / EFFEKTE";
     case PA_OPEN_DEPTH:return "DEPTH FX - EINSTELLUNGEN";
     case PA_OPEN_PLAY:return "SPIELZEIT / FADE / PAUSE";
+    case PA_OPEN_MASKS:return "POLYGONMASKEN AUF DIESEM PROJEKTOR BEARBEITEN";
     case PA_OPEN_TIMELINE:return "WERKZEUGFENSTER: QUELLEN / ZEITLEISTE / FX / TRIGGER / SYSTEM";
     case PA_OPEN_FADE:return "EIN- UND AUSBLENDZEIT";
     case PA_OPEN_PLAYTIME:return "START / ENDE / CLIPDAUER";
@@ -15372,6 +15387,14 @@ static void pie_execute(Window& w, PieAction a) {
         if(act){set_layer_lock(*act,!act->canvasLocked);
             fprintf(stderr,"[Layer] %s: %s\n",act->source.c_str(),act->canvasLocked?"GESPERRT":"ENTSPERRT");}
         pie_close(w);return;
+    case PA_OPEN_MASKS:
+        pie_close(w);
+        if(w.projectionLocked){w.projectionLockWarning=true;w.projectionLockWarningTick=SDL_GetTicks();return;}
+        if(!w.isOverviewTool && !w.isTimelineTool){
+            if(!g_editMode)set_edit_mode_global(true);
+            w.maskEditing=true;w.maskMenu=false;w.maskHandle=-1;
+        }
+        return;
     case PA_OPEN_TIMELINE:
         pie_close(w);
         open_timeline_tool(act,w.displayIdx);
@@ -18829,17 +18852,57 @@ static bool polygon_contains(const OutputPolygon& polygon,float x,float y){
     }
     return inside;
 }
-static constexpr const char* maskActions[]={"Innen ausblenden","Aussen ausblenden","Neue Maske","Naechste Maske","Maske entfernen","Fertig"};
+static constexpr const char* maskActions[]={"Innen ausblenden","Aussen ausblenden","Neue Maske","Naechste Maske","Maske entfernen","Letzten Punkt entfernen","Kantenweichheit","Fertig"};
 static constexpr int maskRows=sizeof(maskActions)/sizeof(*maskActions),maskRowH=28,maskMenuW=190;
 
+// Average horizontal box ramps over vertical samples. A sorted slope sweep
+// emits constant or linearly shaded spans, including for concave polygons.
+static void feather_row(const OutputPolygon& poly,int row,int width,int height,
+                        std::vector<MaskSpan>& spans){
+    const int samples=std::max(4,poly.feather);
+    const float radius=poly.feather*.5f;
+    std::vector<std::pair<float,float>> events;
+    for(int k=0;k<samples;++k){
+        float y=(row+.5f-radius+(k+.5f)*poly.feather/samples)/height;
+        std::vector<float> hits;
+        for(size_t i=0;i<poly.points.size();++i){
+            auto a=poly.points[i],b=poly.points[(i+1)%poly.points.size()];
+            if((a.y>y)!=(b.y>y))hits.push_back(width*(a.x+(y-a.y)*(b.x-a.x)/(b.y-a.y)));
+        }
+        std::sort(hits.begin(),hits.end());
+        float slope=(poly.outside?-1.f:1.f)/(samples*poly.feather);
+        for(float x:hits){
+            events.emplace_back(x-radius,slope);events.emplace_back(x+radius,-slope);
+            slope=-slope;
+        }
+    }
+    std::sort(events.begin(),events.end());
+    float previous=-radius,alpha=poly.outside?1.f:0.f,slope=0;
+    auto emit=[&](float x){
+        float a=std::max(previous,0.f),b=std::min(x,float(width));
+        float left=std::clamp(alpha+(a-previous)*slope,0.f,1.f);
+        float right=std::clamp(alpha+(b-previous)*slope,0.f,1.f);
+        if(b>a && std::max(left,right)>.001f)spans.push_back({a,b,left,right,row});
+        alpha+=(x-previous)*slope;previous=x;
+    };
+    for(auto event:events){emit(event.first);slope+=event.second;}
+    emit(width+radius);
+}
+
+static void set_mask_feather(Window& w,int mouseX){
+    int value=std::clamp(int(std::lround(64.f*(mouseX-w.maskMenuX-8)/(maskMenuW-16))),0,64);
+    if(w.polygons[w.activePolygon].feather!=value){w.polygons[w.activePolygon].feather=value;w.maskDirty=true;}
+}
 static void draw_output_polygon(Window& w){
     if(w.polygons.size()==1 && w.polygons.front().points.empty() && !w.maskEditing)return;
-    if(w.maskDirty || w.maskHeight!=w.height){
+    if(w.maskDirty || w.maskHeight!=w.height || w.maskWidth!=w.width){
+        w.maskWidth=w.width;w.featherSpans.clear();
         w.maskQuads.clear();
         std::vector<float> hits;
         for(const auto& polygon:w.polygons){
             const auto& points=polygon.points;
             for(int row=0;points.size()>=3 && row<w.height;++row){
+                if(polygon.feather){feather_row(polygon,row,w.width,w.height,w.featherSpans);continue;}
                 const float y=(row+.5f)/w.height;
                 hits.clear();
                 if(polygon.outside)hits.push_back(0);
@@ -18861,6 +18924,11 @@ static void draw_output_polygon(Window& w){
     gl_UseProgram(0);glDisable(GL_TEXTURE_2D);glDisable(GL_DEPTH_TEST);
     glColor4f(0,0,0,1);glBegin(GL_QUADS);
     for(auto pt:w.maskQuads)glVertex2f(pt.x*w.width,pt.y);
+    for(const auto& span:w.featherSpans){
+        glColor4f(0,0,0,span.alphaLeft);glVertex2f(span.left,span.row);
+        glColor4f(0,0,0,span.alphaRight);glVertex2f(span.right,span.row);glVertex2f(span.right,span.row+1);
+        glColor4f(0,0,0,span.alphaLeft);glVertex2f(span.left,span.row+1);
+    }
     glEnd();
     if(w.maskEditing && g_editMode){
         auto hit=polygon_corner(w,w.mouseX,w.mouseY);
@@ -18888,7 +18956,16 @@ static void draw_output_polygon(Window& w){
             glBegin(GL_QUADS);glVertex2f(x,y);glVertex2f(x+maskMenuW,y);
             glVertex2f(x+maskMenuW,y+maskRows*maskRowH);glVertex2f(x,y+maskRows*maskRowH);glEnd();
             glColor4f(1,1,1,1);
-            for(int i=0;i<maskRows;++i)draw_text(x+8,y+7+i*maskRowH,1,maskActions[i]);
+            for(int i=0;i<maskRows;++i){
+                std::string label=maskActions[i];
+                if(i==6)label="Weichheit: "+std::to_string(w.polygons[w.activePolygon].feather)+" px";
+                draw_text(x+8,y+5+i*maskRowH,1,label.c_str());
+                if(i==6){
+                    float yy=y+(i+1)*maskRowH-4;
+                    ui::rect(x+8,yy,maskMenuW-16,2,ui::ACCENT_MID);
+                    ui::rect(x+8+(maskMenuW-16)*w.polygons[w.activePolygon].feather/64.f-2,yy-2,4,6,ui::ACCENT);
+                }
+            }
         }
     }
 }
@@ -21646,6 +21723,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
        ev.x>=w.width-57){close_overview_tool();{traceReturn(__LINE__);return;}}
     if(g_import.active){traceReturn(__LINE__);return;} // Preview is modal: no accidental projector movement.
     if(g_editMode && w.maskEditing && !w.projectionLocked && !g_confirmExit){
+        w.maskFeatherDrag=false;
         auto hit=polygon_corner(w,ev.x,ev.y);
         if(ev.button==SDL_BUTTON_RIGHT){
             if(hit.first>=0)w.activePolygon=hit.first;
@@ -21667,7 +21745,10 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
                 case 4:w.polygons.erase(w.polygons.begin()+w.activePolygon);
                     if(w.polygons.empty())w.polygons.emplace_back();
                     w.activePolygon=std::min(w.activePolygon,w.polygons.size()-1);break;
-                case 5:w.maskEditing=false;save_state(g_statePath,true);break;
+                case 5:if(!w.polygons[w.activePolygon].points.empty())w.polygons[w.activePolygon].points.pop_back();break;
+                case 6:set_mask_feather(w,ev.x);w.maskFeatherDrag=true;
+                    w.maskMenu=true;break;
+                case 7:w.maskEditing=false;save_state(g_statePath,true);break;
             }
             w.maskDirty=true;
         }else if(ev.button==SDL_BUTTON_LEFT){
@@ -22132,7 +22213,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
 }
 
 static void handle_mouse_up(Window& w, const SDL_MouseButtonEvent& ev) {
-    if(w.maskEditing && g_editMode){w.maskHandle=-1;return;}
+    if(w.maskEditing && g_editMode){w.maskFeatherDrag=false;w.maskHandle=-1;return;}
     if(w.timelineDrag>=0){if(w.timelineDrag==10)timeline_apply_drag(w,float(ev.x),float(ev.y));timeline_mouse_up(w);SDL_CaptureMouse(SDL_FALSE);return;}
 
     if(g_import.active)return;
@@ -22183,6 +22264,7 @@ static void handle_mouse_motion(Window& w, const SDL_MouseMotionEvent& ev) {
     w.mouseX = ev.x; w.mouseY = ev.y;
     if(g_import.active)return;
     if(g_editMode && w.maskEditing && !w.projectionLocked){
+        if(w.maskMenu && w.maskFeatherDrag && (ev.state&SDL_BUTTON_LMASK)){set_mask_feather(w,ev.x);return;}
         if((ev.state&SDL_BUTTON_LMASK) && w.maskHandle>=0 && size_t(w.maskHandle)<w.polygons[w.activePolygon].points.size()){
             w.polygons[w.activePolygon].points[w.maskHandle]={std::clamp(float(ev.x)/w.width,0.f,1.f),std::clamp(float(ev.y)/w.height,0.f,1.f)};
             w.maskDirty=true;
