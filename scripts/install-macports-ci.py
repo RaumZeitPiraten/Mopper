@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Install the official MacPorts package for the Intel CI runner."""
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -14,7 +15,11 @@ def main():
     names = {"15": "Sequoia", "14": "Sonoma"}
     name = names[major]
     url = "https://api.github.com/repos/macports/macports-base/releases/latest"
-    with urllib.request.urlopen(url, timeout=30) as f:
+    request = urllib.request.Request(url)
+    token = os.environ.get("GH_TOKEN")
+    if token:
+        request.add_header("Authorization", "Bearer " + token)
+    with urllib.request.urlopen(request, timeout=30) as f:
         release = json.load(f)
     pattern = re.compile(r"MacPorts-[0-9.]+-" + major + r"-" + name + r"\.pkg$")
     matches = [a for a in release["assets"] if pattern.fullmatch(a["name"])]

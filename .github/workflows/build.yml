@@ -55,6 +55,8 @@ jobs:
           echo "PKG_CONFIG_PATH=$(brew --prefix zlib)/lib/pkgconfig:$(brew --prefix libffi)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           echo "MOPPER_MAC_DEPS_PREFIX=$(brew --prefix)" >> "$GITHUB_ENV"
       - name: Prepare Intel MacPorts cache directories
+        env:
+          GH_TOKEN: ${{ github.token }}
         if: matrix.target == 'macos-intel'
         run: |
           if [[ ! -x /opt/local/bin/port ]]; then
@@ -69,6 +71,8 @@ jobs:
           path: ${{ runner.temp }}/mopper-macports-cache
           key: macports-macos15-intel-distfiles-v2-${{ hashFiles('.github/workflows/build.yml', 'scripts/install-macports-ci.py') }}
       - name: Intel macOS dependencies (MacPorts)
+        env:
+          GH_TOKEN: ${{ github.token }}
         if: matrix.target == 'macos-intel'
         timeout-minutes: 90
         run: |
