@@ -1521,7 +1521,15 @@ struct MarkerPie {
 };
 
 struct MaskSpan {float left,right,alphaLeft,alphaRight;int row;};
+struct MaskGrip {Vec2 delta{}; bool custom=false;};
+struct MaskNode {MaskGrip in,out;};
+static const float maskColors[][3]={{0,0,0},{1,1,1},{1,0,0},{1,.5f,0},{1,1,0},{0,1,0},{0,1,1},{0,0,1},{1,0,1}};
+static constexpr int maskColorCount=sizeof(maskColors)/sizeof(*maskColors);
 struct OutputPolygon {
+    std::vector<MaskNode> nodes;
+    std::vector<Vec2> contour;
+    std::vector<MaskSpan> paint,interior;
+    int color=0;
     std::vector<Vec2> points;
     bool outside=false;
     int feather=0;
@@ -1532,9 +1540,9 @@ struct Window {
     size_t activePolygon=0;
     bool maskMenu=false,maskFeatherDrag=false;
     int maskMenuX=0,maskMenuY=0;
-    std::vector<MaskSpan> featherSpans;
+    int gripPolygon=-1,gripVertex=-1,dragGrip=0;
     int maskWidth=0;
-    std::vector<Vec2> maskQuads;
+
     bool maskEditing=false, maskDirty=true;
     int maskHandle=-1, maskHeight=0;
     SDL_Window*   sdl = nullptr;
@@ -5804,6 +5812,11 @@ static bool save_state(const std::string& path, bool quiet = false) {
             f << "POLY " << polygon.outside;
             for(auto point:polygon.points) f << " " << point.x << " " << point.y;
             f << "\n";
+            if(polygon.color)f << "PC " << polygon.color << "\n";
+            for(size_t i=0;i<polygon.nodes.size();++i)for(int side:{-1,1}){
+                const auto& g=side<0?polygon.nodes[i].in:polygon.nodes[i].out;
+                if(g.custom)f << "PG " << i << " " << side << " " << g.delta.x << " " << g.delta.y << "\n";
+            }
             if(polygon.feather)f << "PF " << polygon.feather << "\n";
         }
         f << "V " << (w->viewCropReady?1:0);
@@ -6040,6 +6053,14 @@ static bool load_state(const std::string& path, bool startWindowed) {
             if(!polygon.points.empty()){
                 if(curWin->polygons.front().points.empty())curWin->polygons.clear();
                 curWin->polygons.push_back(std::move(polygon));
+            }
+        } else if(curWin && line.compare(0,3,"PC ")==0){
+            int c=0;if(sscanf(line.c_str(),"PC %d",&c)==1 && c>=0 && c<maskColorCount)curWin->polygons.back().color=c;
+        } else if(curWin && line.compare(0,3,"PG ")==0){
+            auto& p=curWin->polygons.back();int i,side;Vec2 d;
+            if(sscanf(line.c_str(),"PG %d %d %f %f",&i,&side,&d.x,&d.y)==4 && i>=0 && i<int(p.points.size()) &&
+               (side==1||side==-1) && std::isfinite(d.x)&&std::isfinite(d.y)&&std::abs(d.x)<=1&&std::abs(d.y)<=1){
+                p.nodes.resize(p.points.size());(side<0?p.nodes[i].in:p.nodes[i].out)={d,true};
             }
         } else if(curWin && line.compare(0,3,"PF ")==0){
             int feather=0;
@@ -18843,16 +18864,91 @@ static std::pair<int,int> polygon_corner(const Window& w,int x,int y){
     }
     return hit;
 }
+static Vec2 mask_mix(Vec2 a,Vec2 b,float t){return {a.x+(b.x-a.x)*t,a.y+(b.y-a.y)*t};}
+static Vec2 mask_control(const OutputPolygon& p,int i,int side){
+    Vec2 a=p.points[i];
+    if(i<int(p.nodes.size())){
+        auto grip=side<0?p.nodes[i].in:p.nodes[i].out;
+        if(grip.custom)return {a.x+grip.delta.x,a.y+grip.delta.y};
+    }
+    int n=int(p.points.size());
+    return mask_mix(a,p.points[(i+side+n)%n],1.f/3);
+}
+static void mask_set_control(OutputPolygon& p,int i,int side,Vec2 point){
+    p.nodes.resize(p.points.size());
+    auto& grip=side<0?p.nodes[i].in:p.nodes[i].out;
+    grip={{point.x-p.points[i].x,point.y-p.points[i].y},true};
+}
+static Vec2 mask_curve(const OutputPolygon& p,int i,float t){
+    int j=(i+1)%p.points.size();
+    Vec2 a=mask_control(p,i,1),b=mask_control(p,j,-1);
+    auto mid=mask_mix(a,b,t);
+    return mask_mix(mask_mix(mask_mix(p.points[i],a,t),mid,t),mask_mix(mid,mask_mix(b,p.points[j],t),t),t);
+}
+static int mask_steps(const OutputPolygon& p,size_t i){
+    size_t j=(i+1)%p.points.size();
+    return ((i<p.nodes.size() && p.nodes[i].out.custom)||(j<p.nodes.size() && p.nodes[j].in.custom))?32:1;
+}
+struct MaskEdgeHit {int mask=-1,edge=-1;float t=0;};
+static MaskEdgeHit mask_edge(const Window& w,int x,int y){
+    MaskEdgeHit result;
+    float best=8.f;
+    for(int m=int(w.polygons.size())-1;m>=0;--m){
+        const auto& p=w.polygons[m];
+        for(int i=0;p.points.size()>=2 && i<int(p.points.size());++i){
+            Vec2 a=p.points[i];
+            int steps=mask_steps(p,i);
+            for(int k=1;k<=steps;++k){
+                Vec2 b=mask_curve(p,i,float(k)/steps);
+                float dx=(b.x-a.x)*w.width,dy=(b.y-a.y)*w.height;
+                float px=x-a.x*w.width,py=y-a.y*w.height;
+                float u=std::clamp((px*dx+py*dy)/std::max(.000001f,dx*dx+dy*dy),0.f,1.f);
+                float d=std::hypot(px-u*dx,py-u*dy);
+                if(d<best){best=d;result={m,i,(k-1+u)/steps};}
+                a=b;
+            }
+        }
+    }
+    return result;
+}
+static void mask_split(OutputPolygon& p,int i,float t){
+    int j=(i+1)%p.points.size();
+    Vec2 a=mask_control(p,i,1),b=mask_control(p,j,-1);
+    auto left=mask_mix(p.points[i],a,t),right=mask_mix(b,p.points[j],t);
+    auto mid=mask_mix(a,b,t),l=mask_mix(left,mid,t),r=mask_mix(mid,right,t);
+    mask_set_control(p,i,1,left);mask_set_control(p,j,-1,right);
+    p.points.insert(p.points.begin()+i+1,mask_mix(l,r,t));
+    p.nodes.insert(p.nodes.begin()+i+1,MaskNode{});
+    mask_set_control(p,i+1,-1,l);mask_set_control(p,i+1,1,r);
+}
 static bool polygon_contains(const OutputPolygon& polygon,float x,float y){
     bool inside=false;
-    const auto& pts=polygon.points;
+    const auto& pts=polygon.contour;
     for(size_t i=0;i<pts.size();++i){
         auto a=pts[i], b=pts[(i+1)%pts.size()];
         if((a.y>y)!=(b.y>y) && x<a.x+(y-a.y)*(b.x-a.x)/(b.y-a.y))inside=!inside;
     }
     return inside;
 }
-static constexpr const char* maskActions[]={"Innen ausblenden","Aussen ausblenden","Neue Maske","Naechste Maske","Maske entfernen","Letzten Punkt entfernen","Kantenweichheit","Fertig"};
+static int mask_target(const Window& w,int x,int y,std::pair<int,int> corner,MaskEdgeHit edge){
+    if(corner.first>=0)return corner.first;
+    if(edge.mask>=0)return edge.mask;
+    for(int m=int(w.polygons.size())-1;m>=0;--m)
+        if(polygon_contains(w.polygons[m],float(x)/w.width,float(y)/w.height))return m;
+    return -1;
+}
+static bool mask_grips_visible(const Window& w){
+    return w.gripPolygon>=0 && w.gripPolygon<int(w.polygons.size()) && w.gripVertex>=0 &&
+           w.gripVertex<int(w.polygons[w.gripPolygon].points.size()) && w.polygons[w.gripPolygon].points.size()>=3;
+}
+static int mask_grip_hit(const Window& w,int x,int y){
+    if(mask_grips_visible(w))for(int side:{-1,1}){
+        auto pt=mask_control(w.polygons[w.gripPolygon],w.gripVertex,side);
+        if(std::hypot(x-pt.x*w.width,y-pt.y*w.height)<9)return side;
+    }
+    return 0;
+}
+static constexpr const char* maskActions[]={"Innen ausblenden","Aussen ausblenden","Neue Maske","Naechste Maske","Maske entfernen","Letzten Punkt entfernen","Kantenweichheit","Farbe","Fertig"};
 static constexpr int maskRows=sizeof(maskActions)/sizeof(*maskActions),maskRowH=28,maskMenuW=190;
 
 // Average horizontal box ramps over vertical samples. A sorted slope sweep
@@ -18865,8 +18961,8 @@ static void feather_row(const OutputPolygon& poly,int row,int width,int height,
     for(int k=0;k<samples;++k){
         float y=(row+.5f-radius+(k+.5f)*poly.feather/samples)/height;
         std::vector<float> hits;
-        for(size_t i=0;i<poly.points.size();++i){
-            auto a=poly.points[i],b=poly.points[(i+1)%poly.points.size()];
+        for(size_t i=0;i<poly.contour.size();++i){
+            auto a=poly.contour[i],b=poly.contour[(i+1)%poly.contour.size()];
             if((a.y>y)!=(b.y>y))hits.push_back(width*(a.x+(y-a.y)*(b.x-a.x)/(b.y-a.y)));
         }
         std::sort(hits.begin(),hits.end());
@@ -18896,47 +18992,57 @@ static void set_mask_feather(Window& w,int mouseX){
 static void draw_output_polygon(Window& w){
     if(w.polygons.size()==1 && w.polygons.front().points.empty() && !w.maskEditing)return;
     if(w.maskDirty || w.maskHeight!=w.height || w.maskWidth!=w.width){
-        w.maskWidth=w.width;w.featherSpans.clear();
-        w.maskQuads.clear();
-        std::vector<float> hits;
-        for(const auto& polygon:w.polygons){
-            const auto& points=polygon.points;
-            for(int row=0;points.size()>=3 && row<w.height;++row){
-                if(polygon.feather){feather_row(polygon,row,w.width,w.height,w.featherSpans);continue;}
-                const float y=(row+.5f)/w.height;
+        w.maskWidth=w.width;
+        for(auto& polygon:w.polygons){
+            polygon.paint.clear();polygon.interior.clear();polygon.contour.clear();
+            for(size_t i=0;i<polygon.points.size();++i){
+                int steps=mask_steps(polygon,i);
+                for(int k=0;k<steps;++k)polygon.contour.push_back(mask_curve(polygon,i,float(k)/steps));
+            }
+            const auto& pts=polygon.contour;
+            std::vector<float> hits;
+            for(int row=0;polygon.points.size()>=3 && row<w.height;++row){
                 hits.clear();
-                if(polygon.outside)hits.push_back(0);
-                for(size_t i=0;i<points.size();++i){
-                    auto a=points[i], b=points[(i+1)%points.size()];
-                    if((a.y>y)!=(b.y>y))
-                        hits.push_back(a.x+(y-a.y)*(b.x-a.x)/(b.y-a.y));
+                float y=(row+.5f)/w.height;
+                for(size_t i=0;i<pts.size();++i){
+                    auto a=pts[i],b=pts[(i+1)%pts.size()];
+                    if((a.y>y)!=(b.y>y))hits.push_back(w.width*(a.x+(y-a.y)*(b.x-a.x)/(b.y-a.y)));
                 }
-                if(polygon.outside)hits.push_back(1);
                 std::sort(hits.begin(),hits.end());
-                for(size_t i=1;i<hits.size();i+=2){
-                    float a=hits[i-1], b=hits[i], top=float(row), bottom=top+1;
-                    w.maskQuads.insert(w.maskQuads.end(),{{a,top},{b,top},{b,bottom},{a,bottom}});
-                }
+                for(size_t i=1;i<hits.size();i+=2)
+                    polygon.interior.push_back({hits[i-1],hits[i],1,1,row});
+                if(polygon.feather){feather_row(polygon,row,w.width,w.height,polygon.paint);continue;}
+                if(polygon.outside){hits.insert(hits.begin(),0.f);hits.push_back(float(w.width));}
+                for(size_t i=1;i<hits.size();i+=2)
+                    polygon.paint.push_back({hits[i-1],hits[i],1,1,row});
             }
         }
         w.maskHeight=w.height;w.maskDirty=false;
     }
     gl_UseProgram(0);glDisable(GL_TEXTURE_2D);glDisable(GL_DEPTH_TEST);
-    glColor4f(0,0,0,1);glBegin(GL_QUADS);
-    for(auto pt:w.maskQuads)glVertex2f(pt.x*w.width,pt.y);
-    for(const auto& span:w.featherSpans){
-        glColor4f(0,0,0,span.alphaLeft);glVertex2f(span.left,span.row);
-        glColor4f(0,0,0,span.alphaRight);glVertex2f(span.right,span.row);glVertex2f(span.right,span.row+1);
-        glColor4f(0,0,0,span.alphaLeft);glVertex2f(span.left,span.row+1);
+    auto fill=[](const std::vector<MaskSpan>& spans,float r,float g,float b,float alpha){
+        glBegin(GL_QUADS);
+        for(auto span:spans){
+            glColor4f(r,g,b,span.alphaLeft*alpha);glVertex2f(span.left,span.row);
+            glColor4f(r,g,b,span.alphaRight*alpha);glVertex2f(span.right,span.row);glVertex2f(span.right,span.row+1);
+            glColor4f(r,g,b,span.alphaLeft*alpha);glVertex2f(span.left,span.row+1);
+        }
+        glEnd();
+    };
+    for(const auto& p:w.polygons){
+        auto rgb=maskColors[p.color];fill(p.paint,rgb[0],rgb[1],rgb[2],1);
     }
-    glEnd();
     if(w.maskEditing && g_editMode){
         auto hit=polygon_corner(w,w.mouseX,w.mouseY);
+        auto edge=mask_edge(w,w.mouseX,w.mouseY);
+        int target=mask_target(w,w.mouseX,w.mouseY,hit,edge);
+        if(w.maskMenu)target=int(w.activePolygon);
+        if(target>=0 && w.hasMouse)fill(w.polygons[target].interior,0,.9f,1,.20f);
         for(size_t m=0;m<w.polygons.size();++m){
             bool active=m==w.activePolygon;
             glColor4f(active?0.f:.6f,active?1.f:.7f,1,1);
             glBegin(GL_LINE_LOOP);
-            for(auto pt:w.polygons[m].points)glVertex2f(pt.x*w.width,pt.y*w.height);
+            for(auto pt:w.polygons[m].contour)glVertex2f(pt.x*w.width,pt.y*w.height);
             glEnd();
             for(size_t i=0;i<w.polygons[m].points.size();++i){
                 auto pt=w.polygons[m].points[i];
@@ -18945,6 +19051,22 @@ static void draw_output_polygon(Window& w){
                 glColor4f(hot?1.f:0.f,hot?.7f:1.f,hot?0.f:1.f,1);
                 glBegin(GL_QUADS);glVertex2f(x-d,y-d);glVertex2f(x+d,y-d);
                 glVertex2f(x+d,y+d);glVertex2f(x-d,y+d);glEnd();
+            }
+        }
+        if(!w.maskMenu && w.hasMouse){
+            if(edge.mask>=0 && hit.first<0 && !mask_grip_hit(w,w.mouseX,w.mouseY)){
+                auto& p=w.polygons[edge.mask];glColor4f(1,.7f,0,1);glLineWidth(2);
+                glBegin(GL_LINE_STRIP);
+                for(int k=0;k<=32;++k){auto pt=mask_curve(p,edge.edge,k/32.f);glVertex2f(pt.x*w.width,pt.y*w.height);}
+                glEnd();glLineWidth(1);
+            }
+            if(mask_grips_visible(w)){
+                auto& p=w.polygons[w.gripPolygon];auto anchor=p.points[w.gripVertex];
+                for(int side:{-1,1}){
+                    auto pt=mask_control(p,w.gripVertex,side);float x=pt.x*w.width,y=pt.y*w.height;
+                    glColor4f(1,.68f,.2f,1);glBegin(GL_LINES);glVertex2f(anchor.x*w.width,anchor.y*w.height);glVertex2f(x,y);glEnd();
+                    glBegin(GL_QUADS);glVertex2f(x-5,y);glVertex2f(x,y-5);glVertex2f(x+5,y);glVertex2f(x,y+5);glEnd();
+                }
             }
         }
         auto label="MASKEN   "+std::to_string(w.activePolygon+1)+" / "+std::to_string(w.polygons.size())+
@@ -18959,6 +19081,15 @@ static void draw_output_polygon(Window& w){
             for(int i=0;i<maskRows;++i){
                 std::string label=maskActions[i];
                 if(i==6)label="Weichheit: "+std::to_string(w.polygons[w.activePolygon].feather)+" px";
+                if(i==7){
+                    for(int j=0;j<maskColorCount;++j){
+                        float x0=x+j*maskMenuW/maskColorCount, yy=y+i*maskRowH+4;
+                        auto rgb=maskColors[j];glColor4f(rgb[0],rgb[1],rgb[2],1);
+                        glBegin(GL_QUADS);glVertex2f(x0+1,yy);glVertex2f(x0+18,yy);glVertex2f(x0+18,yy+18);glVertex2f(x0+1,yy+18);glEnd();
+                        if(j==w.polygons[w.activePolygon].color)ui::rect(x0+1,yy+19,17,2,ui::ACCENT);
+                    }
+                    glColor4f(1,1,1,1);continue;
+                }
                 draw_text(x+8,y+5+i*maskRowH,1,label.c_str());
                 if(i==6){
                     float yy=y+(i+1)*maskRowH-4;
@@ -19750,8 +19881,8 @@ static void render_window(Window& w, int windowIndex, int windowCount) {
                  la.pingpong ? " PP" : "");
         const float* col = g_layerColors[w.activeLayer % 8];
         glColor4f(col[0], col[1], col[2], 1);
-        draw_text(10, 36, 2.0f, buf);
-        y = 60;
+        draw_text(10, y, 2.0f, buf);
+        y += 24;
         if (la.playtimeMax > 0 || la.playtimeStart > 0) {
             snprintf(buf, sizeof(buf), "PLAY %.1f-%.1fS",
                      la.playtimeStart,
@@ -20990,7 +21121,7 @@ static void handle_key(Window& w, SDL_Keycode k, bool shift, bool ctrl,
             if(!w.maskEditing)save_state(g_statePath,true);
         }else if(k==SDLK_i){w.polygons[w.activePolygon].outside=!w.polygons[w.activePolygon].outside;w.maskDirty=true;}
         else if(k==SDLK_BACKSPACE && !w.polygons[w.activePolygon].points.empty()){
-            w.maskHandle=-1;w.polygons[w.activePolygon].points.pop_back();w.maskDirty=true;
+            w.maskHandle=-1;w.polygons[w.activePolygon].points.pop_back();w.polygons[w.activePolygon].nodes.resize(w.polygons[w.activePolygon].points.size());w.maskDirty=true;
         }
         return;
     }
@@ -21726,9 +21857,9 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
         w.maskFeatherDrag=false;
         auto hit=polygon_corner(w,ev.x,ev.y);
         if(ev.button==SDL_BUTTON_RIGHT){
-            if(hit.first>=0)w.activePolygon=hit.first;
-            else for(size_t m=w.polygons.size();m>0;--m)
-                if(polygon_contains(w.polygons[m-1],float(ev.x)/w.width,float(ev.y)/w.height)){w.activePolygon=m-1;break;}
+            int target=mask_target(w,ev.x,ev.y,hit,mask_edge(w,ev.x,ev.y));
+            if(target>=0)w.activePolygon=target;
+            w.gripPolygon=-1;w.dragGrip=0;
             w.maskHandle=-1;w.maskMenu=true;
             w.maskMenuX=std::clamp(ev.x,0,std::max(0,w.width-maskMenuW));
             w.maskMenuY=std::clamp(ev.y,0,std::max(0,w.height-maskRows*maskRowH));
@@ -21745,13 +21876,25 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
                 case 4:w.polygons.erase(w.polygons.begin()+w.activePolygon);
                     if(w.polygons.empty())w.polygons.emplace_back();
                     w.activePolygon=std::min(w.activePolygon,w.polygons.size()-1);break;
-                case 5:if(!w.polygons[w.activePolygon].points.empty())w.polygons[w.activePolygon].points.pop_back();break;
+                case 5:if(!w.polygons[w.activePolygon].points.empty())w.polygons[w.activePolygon].points.pop_back();w.polygons[w.activePolygon].nodes.resize(w.polygons[w.activePolygon].points.size());break;
                 case 6:set_mask_feather(w,ev.x);w.maskFeatherDrag=true;
                     w.maskMenu=true;break;
-                case 7:w.maskEditing=false;save_state(g_statePath,true);break;
+                case 7:w.polygons[w.activePolygon].color=x*maskColorCount/maskMenuW;break;
+                case 8:w.maskEditing=false;save_state(g_statePath,true);break;
             }
             w.maskDirty=true;
         }else if(ev.button==SDL_BUTTON_LEFT){
+            w.dragGrip=hit.first<0?mask_grip_hit(w,ev.x,ev.y):0;
+            if(w.dragGrip){w.activePolygon=w.gripPolygon;w.maskHandle=w.gripVertex;return;}
+            auto edge=mask_edge(w,ev.x,ev.y);
+            if(hit.first<0 && edge.mask>=0){
+                auto& p=w.polygons[edge.mask];
+                if(p.points.size()<256){
+                    mask_split(p,edge.edge,edge.t);w.activePolygon=edge.mask;
+                    w.maskHandle=edge.edge+1;w.maskDirty=true;
+                }
+                return;
+            }
             w.maskHandle=hit.second;
             if(hit.first>=0)w.activePolygon=hit.first;
             if(w.maskHandle<0 && w.polygons[w.activePolygon].points.size()<256){
@@ -22213,7 +22356,7 @@ static void handle_mouse_down(Window& w, const SDL_MouseButtonEvent& ev) {
 }
 
 static void handle_mouse_up(Window& w, const SDL_MouseButtonEvent& ev) {
-    if(w.maskEditing && g_editMode){w.maskFeatherDrag=false;w.maskHandle=-1;return;}
+    if(w.maskEditing && g_editMode){w.maskFeatherDrag=false;w.dragGrip=0;w.maskHandle=-1;return;}
     if(w.timelineDrag>=0){if(w.timelineDrag==10)timeline_apply_drag(w,float(ev.x),float(ev.y));timeline_mouse_up(w);SDL_CaptureMouse(SDL_FALSE);return;}
 
     if(g_import.active)return;
@@ -22265,6 +22408,14 @@ static void handle_mouse_motion(Window& w, const SDL_MouseMotionEvent& ev) {
     if(g_import.active)return;
     if(g_editMode && w.maskEditing && !w.projectionLocked){
         if(w.maskMenu && w.maskFeatherDrag && (ev.state&SDL_BUTTON_LMASK)){set_mask_feather(w,ev.x);return;}
+        if(!(ev.state&SDL_BUTTON_LMASK) && !w.maskMenu){
+            auto hit=polygon_corner(w,ev.x,ev.y);
+            if(hit.first>=0){w.gripPolygon=hit.first;w.gripVertex=hit.second;}
+        }
+        if((ev.state&SDL_BUTTON_LMASK) && w.dragGrip && mask_grips_visible(w)){
+            Vec2 pt{std::clamp(float(ev.x)/w.width,0.f,1.f),std::clamp(float(ev.y)/w.height,0.f,1.f)};
+            mask_set_control(w.polygons[w.gripPolygon],w.gripVertex,w.dragGrip,pt);w.maskDirty=true;return;
+        }
         if((ev.state&SDL_BUTTON_LMASK) && w.maskHandle>=0 && size_t(w.maskHandle)<w.polygons[w.activePolygon].points.size()){
             w.polygons[w.activePolygon].points[w.maskHandle]={std::clamp(float(ev.x)/w.width,0.f,1.f),std::clamp(float(ev.y)/w.height,0.f,1.f)};
             w.maskDirty=true;
