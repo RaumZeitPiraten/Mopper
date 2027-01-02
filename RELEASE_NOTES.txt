@@ -1,3 +1,3 @@
-MOPPER 1.4.89 · Masken pro Projektor
+MOPPER 1.4.90 · Bézier-Masken und Farbauswahl
 
-MASKEN im Pizza-Menü oder F6 öffnet den Masken-Arbeitsbereich. Mehrere Polygone pro Ausgang, hervorgehobene Eckpunkte und ein Rechtsklick-Menü erleichtern das Maskieren einzelner Fenster. Innen-/Außenmodus und Kantenweichheit (0–64 px) werden pro Maske gespeichert.
+Im Maskenmodus Kanten hervorheben und Eckpunkte einfügen. Flächen beim Hover auswählen, Bézier-Griffe an Ecken ziehen und Maskenfarben per Rechtsklick wählen. HUD-Zeilen oben links getrennt.
